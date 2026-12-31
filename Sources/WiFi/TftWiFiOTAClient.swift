@@ -35,8 +35,9 @@ struct TftWiFiOTAClient {
         /// 收到「重传」之后，等多久没有新的应答才算安静（车机对乱序的包会每包回一条重传请求）
         var quietAfterResend: TimeInterval = 0.5
         var maxResends = 5
-        /// 每 4 包（约 548 字节）交给协议栈一次，对应车机 AP 的 512 字节读取 / 1024 字节 kfifo
-        var packetsPerSend = 4
+        /// 整窗一次交给 TCP 协议栈发送（128 包 ≈ 17.5 KB），对齐安卓 OutputStream 连续写入内核缓冲区的行为，
+        /// 避免 4 包一停等触发 iOS NWConnection 串行 await 与车机 Delayed ACK 拖慢；由 TCP 滑动窗口自动按车机 rwnd 流控。
+        var packetsPerSend = TftWiFiOta.defaultWindow
 
         static let production = Timing()
     }
@@ -221,7 +222,8 @@ struct TftWiFiOTAClient {
             // 断点续传的起点不在窗口边界上：从 101 续传时车机会在 127 处先应答一次，
             // 所以这里也先发 101…127 等这一次确认，再发下一窗。
             let windowEnd = min(packetCount - 1, packetIndex + (window - 1 - packetIndex % window))
-            var batch = Data()
+            let batchPacketCount = min(timing.packetsPerSend, windowEnd - packetIndex + 1)
+            var batch = Data(capacity: batchPacketCount * (TftWiFiOta.packetSize + 9))
             for index in packetIndex...windowEnd {
                 let offset = index * TftWiFiOta.packetSize
                 let end = min(firmware.count, offset + TftWiFiOta.packetSize)

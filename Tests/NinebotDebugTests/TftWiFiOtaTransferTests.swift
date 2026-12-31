@@ -729,11 +729,10 @@ final class TftWiFiOtaTransferTests: XCTestCase {
         XCTAssertTrue(run.sentFrames.isEmpty, "nothing is sent on a connection that never opened")
     }
 
-    func testEverySendIsAtMostFourPackets() async throws {
-        // 车机 AP 的收包 kfifo 只有 1024 字节：一次最多交 4 包（约 548 字节）
-        XCTAssertEqual(TftWiFiOTAClient.Timing.production.packetsPerSend, 4)
-        XCTAssertEqual(4 * (TftWiFiOta.packetSize + 9), 548)
-        XCTAssertLessThan(548, 1024 - TftWiFiOta.packetSize)
+    func testProductionSendsFullWindowPerFlush() async throws {
+        // 整窗一次提交给内核 TCP 协议栈流控（128 包 = 17536 字节），避免小包串行 await 触发 Delayed ACK 拖慢
+        XCTAssertEqual(TftWiFiOTAClient.Timing.production.packetsPerSend, TftWiFiOta.defaultWindow)
+        XCTAssertEqual(TftWiFiOta.defaultWindow * (TftWiFiOta.packetSize + 9), 17536)
     }
 }
 
