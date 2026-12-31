@@ -77,13 +77,46 @@ final class BatteryProfileTests: XCTestCase {
         XCTAssertThrowsError(try state.prepareWrite(actual: original, soc: 60, session: session, connection: UUID()))
         XCTAssertThrowsError(try state.prepareWrite(actual: actual, soc: 60, session: session, connection: session.generation))
         XCTAssertNil(state.backup)
-        XCTAssertEqual(state.current, actual)
+        XCTAssertNil(state.current)
         XCTAssertEqual(state.mode, .unknown)
+        XCTAssertNil(state.target(for: session, restore: false, protection: .disabled))
         state.record(actual, readings: readings, for: session)
         try state.prepareWrite(actual: actual, soc: 60, session: session, connection: session.generation)
         XCTAssertThrowsError(try state.verify(original, target: actual, readings: readings, session: session, connection: session.generation))
         XCTAssertEqual(state.current, original)
         XCTAssertEqual(state.backup, actual)
+    }
+
+    func testMissingMeterAllowsOnlyExplicitOverrideAndKeepsOriginalBackup() throws {
+        let original = try XCTUnwrap(BfgProfile(raw: 0xA0))
+        let missing = BfgReadings(values: [.capacity: 0, .packVoltage: 7492])
+        var state = BatteryProfileState()
+        state.record(original, readings: missing, for: session)
+        XCTAssertNil(state.target(for: session, restore: false, protection: .disabled))
+        state.select(capacityMAh: 20_000)
+        XCTAssertNil(BatteryProfileConfirmation(state, session: session, restore: false))
+        let request = try XCTUnwrap(BatteryProfileConfirmation(state, session: session, restore: false, protection: .disabled))
+        XCTAssertEqual(request.protection, .disabled)
+        XCTAssertThrowsError(try state.prepareWrite(actual: original, soc: nil, session: session,
+                                                     connection: UUID(), protection: .disabled))
+        XCTAssertNil(state.backup)
+        try state.prepareWrite(actual: original, soc: nil, session: session,
+                               connection: session.generation, protection: .disabled)
+        XCTAssertEqual(state.backup, original)
+        try state.verify(request.target, target: request.target, readings: missing,
+                         session: session, connection: session.generation)
+        XCTAssertNil(state.target(for: session, restore: true))
+        XCTAssertEqual(state.target(for: session, restore: true, protection: .disabled), original)
+        var changed = state
+        XCTAssertThrowsError(try changed.prepareWrite(actual: original, soc: nil, session: session,
+                                                       connection: session.generation, protection: .disabled))
+        XCTAssertNil(changed.target(for: session, restore: true, protection: .disabled))
+        XCTAssertEqual(changed.backup, original)
+        try state.prepareWrite(actual: request.target, soc: 1, session: session,
+                               connection: session.generation, protection: .disabled)
+        try state.verify(original, target: original, readings: missing, session: session, connection: session.generation)
+        XCTAssertEqual(state.current, original)
+        XCTAssertNil(state.target(for: session, restore: true, protection: .disabled))
     }
 
     func testReadOnlySerialAndSessionIsolation() throws {
@@ -110,6 +143,9 @@ final class BatteryProfileTests: XCTestCase {
             state.record(changed, readings: readings, for: restricted)
             state.select(voltage: 60)
             XCTAssertNil(state.target(for: restricted, restore: false))
+            XCTAssertNil(state.target(for: restricted, restore: false, protection: .disabled))
+            XCTAssertThrowsError(try state.prepareWrite(actual: changed, soc: nil, session: restricted,
+                                                        connection: restricted.generation, protection: .disabled))
             XCTAssertThrowsError(try state.prepareWrite(actual: changed, soc: 60, session: restricted, connection: restricted.generation))
         }
     }

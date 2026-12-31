@@ -69,48 +69,82 @@ struct LogView: View {
     }
 }
 
+/// 下载只准备本地文件。生成、对比或写入分别由对应页面处理。
+struct FirmwarePrerequisiteButton: View {
+    @ObservedObject var model: AppModel
+    let entry: FirmwareEntry
+
+    var body: some View {
+        let state = model.firmwareState(entry)
+        let downloading = model.firmwareDownloadID == entry.id
+        let checking = state == "校验中…"
+        Button {
+            model.downloadFirmware(entry)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.displayName)
+                    Text(entry.file).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if downloading || checking {
+                    ProgressView()
+                    Text(downloading ? "下载中" : "校验中").font(.caption)
+                } else {
+                    Label(state == "校验失败" ? "重新下载" : "下载", systemImage: "arrow.down.circle")
+                        .font(.subheadline)
+                }
+            }
+        }
+        .disabled(!model.canManageFirmware || checking || state == "OK")
+    }
+}
+
 struct FirmwareHashView: View {
     @ObservedObject var model: AppModel
 
-    private var assets: [FirmwareAsset] {
-        FirmwareCatalog.assets(for: model.profile)
-    }
-
     var body: some View {
+        let entries = model.firmwareEntries
         List {
             Section {
-                Text(FirmwareCatalog.stock(for: model.profile)?.fileName ?? "暂无原厂基线")
+                Text(entries.first { !$0.history && $0.writeKind == .disStock }?.file ?? "暂无原厂基线")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
             } header: {
-                Text("基线")
+                Text("原厂 DIS 基线")
+            } footer: {
+                Text("目录列出预期大小和摘要。DIS 核对重新加密后的 BIN，TFT 核对原始 BIN。灯效底包仅供生成和校验。")
             }
 
-            Section {
-                ForEach(assets, id: \.fileName) { asset in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(asset.label).font(.subheadline.weight(.semibold))
-                        Text(asset.fileName)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                        Text("\(asset.size) B · \(asset.sha256)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                        Text(asset.storage == .verificationOnly && model.checks[asset.fileName] == "OK"
-                             ? "哈希已校验" : model.checks[asset.fileName] ?? "待校验")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(model.checks[asset.fileName] == "OK" ? .green : .orange)
-                    }
-                    .padding(.vertical, 2)
-                }
-            } header: {
-                Text("固件")
-            } footer: {
-                Text("内置 TFT 校验后直接发送原始加密 BIN。DIS 写入前会重新加密。两者均核对文件大小和 SHA-256。仅标为「哈希已校验」的固件只供查看。")
-            }
+            hashSection("当前版本", entries.filter { !$0.history })
+            hashSection("历史版本", entries.filter { $0.history })
         }
         .navigationTitle("固件哈希")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func hashSection(_ title: String, _ entries: [FirmwareEntry]) -> some View {
+        if !entries.isEmpty {
+            Section {
+                ForEach(entries) { entry in
+                    let state = model.firmwareDownloadID == entry.id ? "下载中…" : (model.pendingUpdate(for: entry) == nil ? model.firmwareState(entry) : "有更新")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.displayName).font(.subheadline.weight(.semibold))
+                        Text(entry.file).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        Text("\(entry.size) B · SHA-256").font(.caption2)
+                        Text(verbatim: entry.sha256).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        Text(state == "OK" ? "已校验" : state)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(state == "OK" ? Color.green : state == "校验失败" ? .red : .secondary)
+                    }
+                    .textSelection(.enabled)
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text(title)
+            }
+        }
     }
 }
 
@@ -119,23 +153,41 @@ struct FirmwareDiffView: View {
     @State private var comparisons: [FirmwareDiff.Comparison] = []
     @State private var loading = true
 
+    private var latestDIS: [FirmwareEntry] {
+        model.firmwareEntries.filter { !$0.history && !$0.isBase && !$0.isTFT }
+    }
+
     var body: some View {
+        let entries = latestDIS
+        let base = entries.first { $0.writeKind == .disStock }
+        let missing = entries.filter { model.firmwareState($0) != "OK" }
+        let ready = entries.filter { model.firmwareState($0) == "OK" }
         List {
             Section {
-                Text(FirmwareCatalog.stock(for: model.profile).map { "基线：\($0.fileName)" } ?? "暂无原厂基线")
+                Text(base?.file ?? "暂无原厂基线")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
+            } header: {
+                Text("原厂 DIS 基线")
+            } footer: {
+                Text("下载原厂 DIS 和想对比的版本后，可离线逐字节对比当前目录中的 DIS 固件。")
             }
 
-            if loading {
+            if base != nil && entries.count > 1 && !missing.isEmpty {
+                Section("待下载或校验") {
+                    ForEach(missing) { entry in
+                        FirmwarePrerequisiteButton(model: model, entry: entry)
+                    }
+                }
+            }
+
+            if entries.count < 2 || base == nil {
+                Text("当前方案没有可对比的 DIS 固件。").font(.footnote).foregroundStyle(.secondary)
+            } else if loading {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text("逐字节对比中…").font(.footnote).foregroundStyle(.secondary)
                 }
-            } else if comparisons.isEmpty {
-                Text("当前方案只有原厂包，没有可对比的内置固件。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             } else {
                 ForEach(comparisons) { item in
                     DisclosureGroup {
@@ -177,11 +229,18 @@ struct FirmwareDiffView: View {
         }
         .navigationTitle("固件对比")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            let profile = model.profile
+        .task(id: ready) {
+            guard let base, ready.contains(where: { $0.id == base.id }), ready.count > 1 else {
+                comparisons = []
+                loading = false
+                return
+            }
+            loading = true
+            let variants = ready.filter { $0.id != base.id }.map(\.asset)
             let result = await Task.detached(priority: .userInitiated) {
-                FirmwareDiff.compareAll(profile: profile)
+                FirmwareDiff.compare(base: base.asset, variants: variants)
             }.value
+            guard !Task.isCancelled else { return }
             comparisons = result
             loading = false
         }

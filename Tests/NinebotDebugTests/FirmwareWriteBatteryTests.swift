@@ -2,6 +2,17 @@ import XCTest
 @testable import NinebotDebug
 
 final class FirmwareWriteBatteryTests: XCTestCase {
+    func testDisabledProtectionOnlyRelaxesTheCutoff() throws {
+        for percent in 0...100 {
+            XCTAssertEqual(try FirmwareWriteBattery.checkedPercentage(percent, protection: .disabled), percent)
+        }
+        for percent in [nil, -1, 101, 255] as [Int?] {
+            XCTAssertThrowsError(try FirmwareWriteBattery.checkedPercentage(percent, protection: .disabled)) { error in
+                XCTAssertEqual(error as? FirmwareWriteBattery.CheckError, .unavailable)
+            }
+        }
+    }
+
     func testWriteRequiresMoreThanTenPercent() throws {
         for percent in 0...10 {
             XCTAssertThrowsError(try FirmwareWriteBattery.checkedPercentage(percent)) { error in

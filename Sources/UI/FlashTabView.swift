@@ -11,36 +11,14 @@ struct FlashTabView: View {
     @ObservedObject var model: AppModel
     let readingFirmware: FirmwareImportTarget?
     let firmwareImportError: (target: FirmwareImportTarget, message: String)?
+    let activeUpdate: ReleaseUpdateBanner?
     let onPickFirmware: (FirmwareImportTarget) -> Void
 
+    #if THEME_STORE
+    @State private var selectedTheme: NTMFile?
+    #endif
     @State private var selectedBoard: FirmwareBoardTab = .dis
-    @State private var showFirmwareChecks = false
     @State private var showProfilePicker = false
-
-    private var firmwareRows: [FirmwareAsset] {
-        FirmwareCatalog.assets(for: model.profile)
-    }
-
-    private var disFirmwareRows: [FirmwareAsset] {
-        firmwareRows.filter { !$0.isTFT }
-    }
-
-    private var tftFirmwareRows: [FirmwareAsset] {
-        firmwareRows.filter { $0.isTFT }
-    }
-
-    private var verifiedCount: Int {
-        firmwareRows.filter { model.checks[$0.fileName] == "OK" }.count
-    }
-
-    private var hasCheckFailure: Bool {
-        firmwareRows.contains { asset in
-            if let status = model.checks[asset.fileName] {
-                return status != "OK" && status != "校验中…"
-            }
-            return false
-        }
-    }
 
     private var canUseVehicleControls: Bool {
         model.connected && model.authenticated && model.isOperationIdle
@@ -53,6 +31,14 @@ struct FlashTabView: View {
     var body: some View {
         CompatNavigationStack {
             Form {
+                if let activeUpdate {
+                    Section { activeUpdate }
+                }
+
+                if !model.firmwareUpdates.isEmpty {
+                    Section { FirmwareUpdateNotice(model: model, importing: readingFirmware != nil) }
+                }
+
                 vehicleCardSection
 
                 if !model.writingFirmware, model.vehicleSession != nil, let record = model.interruptedWrite {
@@ -63,10 +49,25 @@ struct FlashTabView: View {
                     progressSection
                 }
 
+                #if THEME_STORE
+                PostFlashStatusView(model: model)
+
+                Section {
+                    NavigationLink {
+                        ThemeUploadView(model: model, file: $selectedTheme)
+                    } label: {
+                        writeLabel("主题市场与上传", selectedTheme?.name ?? "主题预览与导入、智能续航、仪表存储",
+                                   symbol: "paintpalette.fill", tint: .purple)
+                    }
+                    .accessibilityIdentifier("themeUploadEntry")
+                    .disabled(!model.isOperationIdle || readingFirmware != nil)
+                }
+                #endif
+
                 profileSection
                 firmwareBoardSection
             }
-            .navigationTitle("NinebotDebug")
+            .navigationTitle(RootView.appTitle)
             .sheet(isPresented: $showProfilePicker) {
                 ProfilePickerSheet(selected: model.profile) { profile in
                     model.selectFirmwareProfile(profile)
@@ -92,7 +93,7 @@ struct FlashTabView: View {
                                 } label: {
                                     Label("重新读取身份", systemImage: "person.text.rectangle")
                                 }
-                                .disabled(model.busy)
+                                .disabled(!model.isOperationIdle)
                             }
                             if model.hasSavedKey {
                                 Button(role: .destructive) {
@@ -100,7 +101,7 @@ struct FlashTabView: View {
                                 } label: {
                                     Label("删除本机密钥", systemImage: "trash")
                                 }
-                                .disabled(model.busy)
+                                .disabled(!model.isOperationIdle)
                             }
                             Divider()
                             Button(role: .destructive) {
@@ -108,7 +109,7 @@ struct FlashTabView: View {
                             } label: {
                                 Label("断开连接", systemImage: "bolt.slash")
                             }
-                            .disabled(model.busy)
+                            .disabled(!model.isOperationIdle)
                         } label: {
                             Image(systemName: "ellipsis.circle")
                         }
@@ -118,7 +119,7 @@ struct FlashTabView: View {
                         } label: {
                             Image(systemName: "antenna.radiowaves.left.and.right")
                         }
-                        .disabled(model.busy)
+                        .disabled(!model.isOperationIdle)
                         .accessibilityLabel("设备列表")
                     }
                 }
@@ -192,7 +193,7 @@ struct FlashTabView: View {
                             IconTile(symbol: "key.horizontal", tint: .orange)
                         }
                     }
-                    .disabled(model.identity == nil || model.busy)
+                    .disabled(model.identity == nil || !model.isOperationIdle)
 
                     Button {
                         model.loginWithSavedKey()
@@ -206,7 +207,7 @@ struct FlashTabView: View {
                             IconTile(symbol: "person.badge.key", tint: .accentColor)
                         }
                     }
-                    .disabled(!model.hasSavedKey || model.busy)
+                    .disabled(!model.hasSavedKey || !model.isOperationIdle)
                 }
             } else {
                 VStack(alignment: .leading, spacing: 12) {
@@ -248,7 +249,7 @@ struct FlashTabView: View {
                             .padding(.vertical, 4)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(model.busy || model.scanning)
+                        .disabled(!model.isOperationIdle || model.scanning)
 
                         if model.lastDeviceID != nil {
                             Button {
@@ -259,7 +260,7 @@ struct FlashTabView: View {
                                     .padding(.vertical, 4)
                             }
                             .buttonStyle(.bordered)
-                            .disabled(model.busy)
+                            .disabled(!model.isOperationIdle)
                         }
                     }
                 }
@@ -274,7 +275,7 @@ struct FlashTabView: View {
                         IconTile(symbol: "list.bullet", tint: .secondary)
                     }
                 }
-                .disabled(model.busy)
+                .disabled(!model.isOperationIdle)
             }
         } footer: {
             if !model.connected {
@@ -288,12 +289,16 @@ struct FlashTabView: View {
     // MARK: - 断点续传与进度
 
     private func interruptedWriteSection(_ record: FirmwareResume) -> some View {
-        Section {
+        let item = model.firmwareIndex.entries.first {
+            $0.profile == record.profileName && $0.writeKind == record.kind && $0.sha256 == record.sha256
+        }
+        let label = record.isCustom ? record.kind.logTitle : item?.displayName ?? "SHA-256 " + record.sha256.prefix(16)
+        return Section {
             VStack(alignment: .leading, spacing: 6) {
                 Label("上次写入未完成 · 约 \(record.percent)%", systemImage: "exclamationmark.triangle.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.orange)
-                Text("\(record.profileName) · \(record.kind.logTitle) · \(record.transport?.rawValue ?? "蓝牙")")
+                Text("\(record.profileName) · \(label) · \(record.transport?.rawValue ?? "蓝牙")")
                     .font(.subheadline)
                 Text(record.kind.isTFT ? "由仪表确认是否有可用断点，无断点时从头传输。" : "DIS 将从第一包重新传输。")
                     .font(.caption)
@@ -432,7 +437,7 @@ struct FlashTabView: View {
             .accessibilityValue(model.profile.rawValue)
             .disabled(!model.isOperationIdle || readingFirmware != nil)
 
-            if let warning = model.firmwareProfileWarning {
+            if let warning = model.selectedProfileNotice {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -445,52 +450,27 @@ struct FlashTabView: View {
                 .padding(.vertical, 2)
             }
 
-            DisclosureGroup(isExpanded: $showFirmwareChecks.animation()) {
-                if !disFirmwareRows.isEmpty {
-                    firmwareGroupHeader(
-                        "DIS 仪表固件",
-                        symbol: "cpu",
-                        tint: .blue,
-                        rows: disFirmwareRows
-                    )
-                    ForEach(disFirmwareRows, id: \.fileName) { asset in
-                        firmwareCheckRow(asset)
-                    }
-                }
-                if !tftFirmwareRows.isEmpty {
-                    firmwareGroupHeader(
-                        "TFT 彩屏固件",
-                        symbol: "display",
-                        tint: .purple,
-                        rows: tftFirmwareRows
-                    )
-                    ForEach(tftFirmwareRows, id: \.fileName) { asset in
-                        firmwareCheckRow(asset)
-                    }
-                }
+            HStack {
                 Button {
-                    model.verifyProfile(force: true)
+                    Task { await model.refreshFirmwareIndex() }
                 } label: {
-                    Label("重新校验内置固件", systemImage: "checkmark.shield")
-                        .font(.subheadline)
-                }
-                .disabled(model.busy)
-            } label: {
-                HStack {
-                    Label {
-                        Text("内置固件校验")
-                    } icon: {
-                        IconTile(symbol: "checkmark.shield", tint: hasCheckFailure ? .red : .green)
-                    }
-                    Spacer()
-                    Text(hasCheckFailure ? "有异常" : "\(verifiedCount)/\(firmwareRows.count) 已通过")
-                        .font(.caption)
-                        .foregroundStyle(hasCheckFailure ? Color.red : Color.secondary)
+                    Label("刷新固件目录", systemImage: "arrow.clockwise")
+                }.buttonStyle(.borderless).disabled(!model.canManageFirmware || readingFirmware != nil)
+                Spacer()
+                if model.refreshingFirmware {
+                    ProgressView()
+                } else {
+                    Button("重新校验") { model.verifyProfile(force: true) }
+                        .buttonStyle(.borderless).disabled(!model.canManageFirmware)
                 }
             }
+            if !model.firmwareNotice.isEmpty {
+                Text(model.firmwareNotice).font(.footnote).foregroundStyle(.secondary)
+            }
         } header: {
-            Text("车型与校验")
+            Text("车型与固件目录")
         } footer: {
+            Text("先联网下载，校验后可离线使用。左滑已下载的固件可更新或删除。")
             if let note = model.profile.manualFirmwareWriteNote {
                 Text(note)
             }
@@ -507,6 +487,7 @@ struct FlashTabView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .disabled(model.preparingTFT || model.writingFirmware || readingFirmware != nil)
 
             if selectedBoard == .dis {
                 disRows
@@ -516,23 +497,33 @@ struct FlashTabView: View {
         } header: {
             Text(selectedBoard == .dis ? "DIS 仪表写入" : "TFT 彩屏写入 · 板 0x23")
         } footer: {
-            if selectedBoard == .dis {
-                if model.authenticated {
-                    Text(model.selfTestOK == true
-                         ? "写入前请确认车型匹配，车辆电量须高于 \(FirmwareWriteBattery.cutoff)%。"
-                         : "协议自检未通过，写入不可用（请在「设置」中运行协议自检）。")
+            if model.authenticated {
+                if model.selfTestOK != true {
+                    Text("协议自检未通过，写入不可用。请在「设置」中运行协议自检。")
+                } else if model.batteryProtection == .disabled {
+                    Text(model.batteryProtection.warning + "请核对仪表型号和固件版本。")
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("文件校验通过不代表车型兼容。请核对仪表型号和固件版本，车辆电量须高于 \(FirmwareWriteBattery.cutoff)%。")
                 }
             } else {
+                Text("可先选择车型或本地文件，认证后才能写入。")
+            }
+            if selectedBoard == .tft {
                 VStack(alignment: .leading, spacing: 4) {
                     if model.profile == .f2z110max {
-                        Text("F2z 110 Max 无内置 TFT，可导入自定义 TFT 文件。")
+                        Text("F2z 110 Max 暂无可下载的 TFT，可导入自定义 TFT 文件。")
                     } else if model.profile == .mmax2 {
                         Text(FirmwareCatalog.mmax2TftStockNote)
-                        Text("两份 v2.5.17 参考包基于 M3 95C TFT，仅限已认证的 1RDA 车辆写入。")
+                        Text(FirmwareCatalog.mmax2TftCardToggle262Note)
+                        #if THEME_STORE && !NTM_LOCAL
+                        Text("标注「主题固件」的两个测试版支持八槽主题上传，投屏小窗默认开启。仅在 QEMU 验证，实车兼容性待验证。")
+                        #endif
+                        Text("v2.5.17 参考包基于 M3 95C TFT，显示已在 QEMU 验证，MMAX2 110P 实车兼容性待验证。仅限已认证的 1RDA 车辆写入。")
                     } else if model.profile == .mzmix2024 {
                         Text(FirmwareCatalog.mzMixThemeWarning)
                     } else if !model.profile.hasTFT {
-                        Text("\(model.profile.rawValue) 无内置 TFT 固件，可导入自定义 TFT 文件。")
+                        Text("\(model.profile.rawValue) 暂无可下载的 TFT 固件，可导入自定义 TFT 文件。")
                     }
                     Text(model.tftWriteTransport == .wifi
                          ? "Wi-Fi 通道需先连仪表热点，核对固件并确认升级后开始写入。"
@@ -544,48 +535,8 @@ struct FlashTabView: View {
 
     @ViewBuilder
     private var disRows: some View {
-        if model.authenticated {
-            if let stock = FirmwareCatalog.stock(for: model.profile), case .plainDIS = stock.storage {
-                firmwareButton(.disStock, "恢复原厂固件", stock.thirdParty ? stock.label : stock.fileName, symbol: "arrow.down.doc")
-            }
-
-            if let speed = FirmwareCatalog.speed(for: model.profile) {
-                firmwareButton(.disSpeed, model.profile.disWriteTitle,
-                               speed.thirdParty ? "第三方用户上传" : "只改显示限速",
-                               symbol: "speedometer")
-            }
-
-            if model.profile == .nzmix {
-                firmwareButton(.nzmixPurpleStrobe, "写入加速紫色爆闪解25",
-                               "NZMIX DIS · 第三方用户上传", symbol: "lightbulb.led")
-            }
-
-            if model.profile == .mzmix2024 {
-                firmwareButton(.lightingFirmwareV14, "写入 DIS 菜单配套固件 v14 TFT R4", "DIS v601 · 需配套 TFT 实用版 v19.4", symbol: "lightbulb.led")
-                firmwareButton(.lightingFirmwareV13, "写入灯效固件 v13", "DIS v601 · 单色功率触发颜色修复", symbol: "lightbulb.led")
-                firmwareButton(.lightingFirmwareV12, "写入灯效固件 v12", "DIS v601 · 旧版灯效", symbol: "lightbulb.led")
-                firmwareButton(.lightingFirmware, "写入灯效固件 v7", "DIS v601 专用，刷完才有灯光设置", symbol: "lightbulb.led")
-            }
-
-            if model.profile.hasRescue {
-                firmwareButton(.disRescue, "F2Z 救砖固件", "MZ2024 兼容层，仅限被引导层拒绝时", symbol: "bandage")
-            }
-
-            if model.profile.hasVoltageOptions {
-                firmwareButton(.disVoltageStock, "原厂 + 时间电压",
-                               FirmwareCatalog.voltage(for: model.profile, stock: true)?.fileName,
-                               symbol: "clock")
-                firmwareButton(.disVoltageUnlock, "显示解锁 + 时间电压",
-                               FirmwareCatalog.voltage(for: model.profile, stock: false)?.fileName,
-                               symbol: "clock.badge.checkmark")
-            }
-        } else {
-            HStack(spacing: 10) {
-                Image(systemName: "lock.fill").foregroundStyle(.secondary)
-                Text("认证车辆后解锁 DIS 写入").font(.subheadline).foregroundStyle(.secondary)
-            }
-        }
-
+        FirmwareDownloadRows(model: model, isTFT: false, importing: readingFirmware != nil)
+            .id(model.profile)
         firmwareImportButton(for: .dis)
 
         if model.authenticated, model.customDIS != nil {
@@ -601,13 +552,6 @@ struct FlashTabView: View {
         }
     }
 
-    private var tftFirmwareSubtitle: String? {
-        switch model.profile {
-        case .fz3_110, .fz330, .mzmax2025, .mmax2: return FirmwareCatalog.tftLabel(for: model.profile)
-        default: return FirmwareCatalog.tft(for: model.profile)?.fileName
-        }
-    }
-
     @ViewBuilder
     private var tftRows: some View {
         LabeledRow("传输通道") {
@@ -618,7 +562,7 @@ struct FlashTabView: View {
             }
             .pickerStyle(.segmented)
             .frame(maxWidth: 160)
-            .disabled(model.busy)
+            .disabled(!model.isOperationIdle)
         }
 
         if model.authenticated {
@@ -630,13 +574,13 @@ struct FlashTabView: View {
                 } label: {
                     HStack(spacing: 10) {
                         writeLabel(
-                            model.extraBusy ? "正在测速与连通检测…" : "延迟连通测试 (Wi-Fi RTT)",
-                            "连接热点并连续 3 次采样 TCP 16868 延迟",
+                            testingWiFi ? "正在测试连接…" : "检查 TFT Wi-Fi 连接",
+                            "连接仪表热点，测试 TCP \(TftWiFiOta.tcpPort) 连通性，不发送固件",
                             symbol: "speedometer",
                             tint: .blue
                         )
                         Spacer(minLength: 6)
-                        if model.extraBusy {
+                        if testingWiFi {
                             ProgressView().scaleEffect(0.8)
                         }
                     }
@@ -650,32 +594,13 @@ struct FlashTabView: View {
                 } label: {
                     writeLabel("本地网络与权限设置", "Wi-Fi 不通时检查本地网络开关", symbol: "gearshape", tint: .secondary)
                 }
+                .disabled(!model.isOperationIdle)
             }
 
-            if model.profile.hasTFT {
-                firmwareButton(.tftStock, model.profile == .f2z110 ? "写入临时 TFT 固件" : "恢复 TFT 原厂",
-                               tftFirmwareSubtitle,
-                               symbol: "rectangle.on.rectangle")
-            }
-
-            if model.profile == .mmax2 {
-                firmwareButton(.mmax2TftReference, FirmwareCatalog.mmax2TftReference.label, nil, symbol: "rectangle.on.rectangle")
-                firmwareButton(.mmax2TftCardToggle, FirmwareCatalog.mmax2TftCardToggle.label, nil, symbol: "pip")
-            }
-
-            if model.profile == .mzmix2024 {
-                firmwareButton(.mzMixPowerPanel, "写入 TFT 实用版 v19.4", "TFT v341 · 需配套 DIS v14 TFT R4", symbol: "gauge.with.dots.needle.33percent")
-                firmwareButton(.tftEva01, "写入 TFT 初号机 · 二级菜单 18", "v341 · EVA01 · NOS · 第三方主题", symbol: "paintbrush.pointed.fill")
-                firmwareButton(.tftEva02, "写入 TFT 明日香 R4（含菜单）", "v341 · EVA02 · NOS50 · 200ms · 第三方主题", symbol: "paintbrush.fill")
-                firmwareButton(.tftChiren, "写入 TFT 赤刃（含菜单）", "v341 · Chiren · NOS50 · 200ms · 第三方主题", symbol: "flame.fill")
-            }
-        } else {
-            HStack(spacing: 10) {
-                Image(systemName: "lock.fill").foregroundStyle(.secondary)
-                Text("认证车辆后解锁 TFT 写入").font(.subheadline).foregroundStyle(.secondary)
-            }
         }
 
+        FirmwareDownloadRows(model: model, isTFT: true, importing: readingFirmware != nil)
+            .id(model.profile)
         firmwareImportButton(for: .tft)
 
         if model.authenticated, model.customTFT != nil {
@@ -689,6 +614,11 @@ struct FlashTabView: View {
     }
 
     // MARK: - 辅助方法
+
+    private var testingWiFi: Bool {
+        if case .checking = model.tftWiFiLinkState { return !model.preparingTFT && !model.writingFirmware }
+        return false
+    }
 
     @ViewBuilder
     private var tftWiFiStatusRow: some View {
@@ -715,7 +645,7 @@ struct FlashTabView: View {
                         .foregroundStyle(.green)
                         .font(.title3)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("仪表 Wi-Fi 已连通")
+                        Text(report != nil ? "上次 TCP 测试通过" : "上次仪表热点连接成功")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.green)
                         Text("\(ssid) · \(host):\(TftWiFiOta.tcpPort)")
@@ -726,15 +656,13 @@ struct FlashTabView: View {
                     Spacer(minLength: 4)
                     if let avg = report?.avgMs {
                         StatusPill(text: "\(avg) ms · \(report?.qualityLabel ?? "")", color: .green)
-                    } else {
-                        StatusPill(text: "已就绪", color: .green)
                     }
                 }
 
                 if let report, let avg = report.avgMs, let minMs = report.minMs, let maxMs = report.maxMs {
                     HStack(spacing: 8) {
                         telemetryMetricBox(
-                            title: "平均延迟",
+                            title: "平均连接耗时",
                             value: "\(avg) ms",
                             sub: "质量：\(report.qualityLabel)"
                         )
@@ -744,6 +672,9 @@ struct FlashTabView: View {
                             sub: "成功 \(report.samples.count)/\(report.attempts)"
                         )
                     }
+                    Text(report.testedAt, format: .dateTime.month().day().hour().minute().second())
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     let seq = report.samples.enumerated().map { "#\($0.offset + 1): \($0.element)ms" }.joined(separator: "  ")
                     Text("逐次采样：\(seq)")
                         .font(.caption2.monospacedDigit())
@@ -757,7 +688,7 @@ struct FlashTabView: View {
                     .foregroundStyle(.red)
                     .padding(.top, 2)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("TFT Wi-Fi 未连通")
+                    Text("上次 TFT Wi-Fi 连接失败")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.red)
                     Text(message)
@@ -770,53 +701,6 @@ struct FlashTabView: View {
         }
     }
 
-    private func firmwareGroupHeader(
-        _ title: String,
-        symbol: String,
-        tint: Color,
-        rows: [FirmwareAsset]
-    ) -> some View {
-        let passed = rows.filter { model.checks[$0.fileName] == "OK" }.count
-        return HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-            Spacer()
-            Text("\(passed)/\(rows.count)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-        }
-        .padding(.top, 2)
-    }
-
-    private func firmwareCheckRow(_ asset: FirmwareAsset) -> some View {
-        let check = checkPresentation(asset)
-        let label = asset.fileName == FirmwareCatalog.mz3StockTft.fileName
-            ? FirmwareCatalog.tftLabel(for: model.profile) ?? asset.label
-            : asset.label
-        return HStack(spacing: 10) {
-            Image(systemName: check.icon)
-                .foregroundStyle(check.color)
-            Text(label).font(.subheadline)
-            Spacer()
-            Text(asset.storage == .verificationOnly && check.label == "已校验" ? "哈希已校验" : check.label)
-                .font(.caption)
-                .foregroundStyle(check.color)
-        }
-    }
-
-    private func checkPresentation(_ asset: FirmwareAsset) -> (icon: String, label: String, color: Color) {
-        switch model.checks[asset.fileName] {
-        case nil: return ("clock", "待校验", .secondary)
-        case "校验中…": return ("clock", "校验中…", .secondary)
-        case "OK": return ("checkmark.circle.fill", "已校验", .green)
-        default: return ("exclamationmark.circle.fill", "校验失败", .red)
-        }
-    }
-
     private func writeLabel(_ title: String, _ subtitle: String?, symbol: String, tint: Color = .accentColor) -> some View {
         Label {
             VStack(alignment: .leading, spacing: 2) {
@@ -825,30 +709,12 @@ struct FlashTabView: View {
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         } icon: {
             IconTile(symbol: symbol, tint: tint)
         }
-    }
-
-    private func firmwareButton(_ kind: WriteKind, _ title: String, _ subtitle: String?, symbol: String) -> some View {
-        let reason = model.authenticated && model.selfTestOK == true ? model.writeRestriction(kind) : nil
-        let asset = kind.bundledAsset(for: model.profile)
-        let checkStatus = asset.flatMap { model.checks[$0.fileName] }
-        return Button {
-            model.requestWrite(kind)
-        } label: {
-            HStack(spacing: 10) {
-                writeLabel(title, reason ?? subtitle, symbol: symbol)
-                Spacer(minLength: 6)
-                if asset != nil {
-                    FirmwareCheckBadge(status: checkStatus)
-                }
-            }
-        }
-        .disabled(!canWrite(kind))
     }
 
     private func firmwareImportButton(for target: FirmwareImportTarget) -> some View {
@@ -887,7 +753,7 @@ struct FlashTabView: View {
                     }
                 }
             }
-            .disabled(model.busy || readingFirmware != nil)
+            .disabled(!model.isOperationIdle || readingFirmware != nil)
 
             if let firmware, readingFirmware != target {
                 VStack(alignment: .leading, spacing: 4) {
@@ -909,7 +775,7 @@ struct FlashTabView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if firmware.isMMAX2TftStock, model.authenticated,
+                    if target == .tft, model.authenticated,
                        let reason = model.writeRestriction(.customTFT) {
                         Text(reason)
                             .font(.caption2)

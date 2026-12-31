@@ -1,6 +1,6 @@
 import Foundation
 
-/// 上电自检：在真正连车之前，用内置固件与已知帧验证密码学移植是否正确。
+/// 连接车辆前用固定样本与已知帧自检，首次启动时无需网络或固件缓存。
 /// 任何一项失败都应该停止使用写入功能。
 enum ProtocolSelfTest {
     struct Result {
@@ -12,17 +12,18 @@ enum ProtocolSelfTest {
         var lines: [String] = []
         var passed = true
 
-        // 1. 用 DIS 样本验证 TEA。TFT 直接读取已加密的 BIN。
-        let asset = FirmwareCatalog.disStock
-        if case .plainDIS(let plainSha256) = asset.storage,
-           let plain = FirmwareCatalog.readBundled(asset.bundledFileName) {
-            let encrypted = NinebotTEA().encrypt(plain)
-            let plainOK = sha256Hex(plain) == plainSha256
-            let binOK = sha256Hex(encrypted) == asset.sha256 && encrypted.count == asset.size
-            lines.append("TEA 重加密：\(plain.count) → \(encrypted.count) 字节，明文\(plainOK ? "OK" : "不符")，与原包\(binOK ? "一致" : "不一致")")
-            passed = passed && plainOK && binOK
-        } else {
-            lines.append("TEA 自检跳过：内置固件未找到")
+        // 1. 固定样本跨越 1024 字节的密钥更新边界，同时校验密文摘要和容器往返。
+        do {
+            let plain = Data((0..<1028).map { UInt8(truncatingIfNeeded: $0) })
+            let tea = NinebotTEA()
+            let encrypted = tea.encrypt(plain)
+            let digest = "a7c9232b2fead633192dec17c01987d8c62c9697ab97b6a6df64363fb3bf3255"
+            let decoded = try tea.decrypt(encrypted)
+            let ok = encrypted.count == 1032 && sha256Hex(encrypted) == digest && decoded == plain
+            lines.append("TEA 固定样本：\(plain.count) → \(encrypted.count) 字节，密文摘要与往返校验\(ok ? "通过" : "失败")")
+            passed = passed && ok
+        } catch {
+            lines.append("TEA 自检失败：\(error.localizedDescription)")
             passed = false
         }
 

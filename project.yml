@@ -10,8 +10,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "2.9.2"
-    CURRENT_PROJECT_VERSION: "134"
+    MARKETING_VERSION: "2.9.1"
+    CURRENT_PROJECT_VERSION: "158"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     SWIFT_STRICT_CONCURRENCY: minimal
 
@@ -22,6 +22,20 @@ targets:
     deploymentTarget: "15.0"
     sources:
       - path: Sources
+        excludes:
+          - "UI/GlitchSplashView.swift"
+          - "Market/**"
+          - "ThemePreview/**"
+          - "PostFlash/**"
+          - "Transfer/**"
+          - "Widget/**"
+          - "NTM/**"
+          - "UI/Theme*.swift"
+          - "UI/Market*.swift"
+          - "UI/NTM*.swift"
+          - "WiFi/MTH*.swift"
+          - "WiFi/NTM*.swift"
+          - "WiFi/Theme*.swift"
       - path: Resources/Assets.xcassets
       - path: Resources/zh-Hans.lproj
         buildPhase: resources
@@ -29,8 +43,11 @@ targets:
         buildPhase: resources
       - path: Resources/splash-logo.png
         buildPhase: resources
-      - path: Resources/Firmware
-        type: folder
+      - path: Resources/LaunchScreen.storyboard
+        buildPhase: resources
+      - path: Resources/Firmware/deltas.json
+        buildPhase: resources
+      - path: Resources/FirmwareIndex/catalog.json
         buildPhase: resources
     settings:
       base:
@@ -62,7 +79,7 @@ targets:
         NSLocationWhenInUseUsageDescription: 手动连接仪表热点时，iOS 要求定位授权才能提供当前 Wi-Fi 名称。App 只核对热点名称，不读取位置坐标。
         NSLocationTemporaryUsageDescriptionDictionary:
           TftHotspotSSID: 临时允许精确位置可让 App 核对当前 Wi-Fi 是否为仪表热点。App 不读取位置坐标。
-        UILaunchScreen: {}
+        UILaunchStoryboardName: LaunchScreen
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIRequiredDeviceCapabilities:
@@ -78,8 +95,18 @@ targets:
       - path: Tests/NinebotDebugTests
         excludes:
           - "Fixtures/**"
+          - "Market*Tests.swift"
+          - "MTH*Tests.swift"
+          - "NTM*Tests.swift"
+          - "PostFlash*Tests.swift"
+          - "Theme*Tests.swift"
+          - "Transfer*Tests.swift"
+          - "Widget*Tests.swift"
       # 整个目录按文件夹引用拷进测试包：参考帧序列在包内是 Fixtures/wifi_ota_golden.json
       - path: Tests/NinebotDebugTests/Fixtures
+        type: folder
+        buildPhase: resources
+      - path: Resources/Firmware
         type: folder
         buildPhase: resources
     dependencies:

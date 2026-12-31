@@ -1,5 +1,17 @@
 import Foundation
 
+enum WriteBatteryProtection {
+    case enabled, disabled
+
+    var warning: String {
+        self == .disabled ? "低电量保护已关闭。请确认车辆供电充足，写入中断可能导致仪表无法启动。" : ""
+    }
+
+    var confirmationPrefix: String {
+        warning.isEmpty ? "" : warning + "\n\n"
+    }
+}
+
 enum FirmwareWriteBattery {
     static let cutoff = 10
     // The stock DIS exposes the vehicle battery percentage as the first byte of this field.
@@ -39,9 +51,9 @@ enum FirmwareWriteBattery {
         return percent <= 100 ? percent : nil
     }
 
-    static func checkedPercentage(_ percent: Int?) throws -> Int {
+    static func checkedPercentage(_ percent: Int?, protection: WriteBatteryProtection = .enabled) throws -> Int {
         guard let percent, (0...100).contains(percent) else { throw CheckError.unavailable }
-        guard percent > cutoff else { throw CheckError.tooLow(percent) }
+        guard protection == .disabled || percent > cutoff else { throw CheckError.tooLow(percent) }
         return percent
     }
 }

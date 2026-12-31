@@ -3,16 +3,13 @@ import SwiftUI
 struct SettingsTabView: View {
     @ObservedObject var model: AppModel
     let installedVersion: AppVersion?
-    let activeUpdate: (update: ReleaseUpdate, version: AppVersion, url: URL)?
-    let onDismissUpdate: (String) -> Void
+    let activeUpdate: ReleaseUpdateBanner?
 
     var body: some View {
         CompatNavigationStack {
             Form {
                 if let banner = activeUpdate {
-                    Section {
-                        updateBanner(banner.update, version: banner.version, url: banner.url)
-                    }
+                    Section { banner }
                 }
 
                 Section {
@@ -54,6 +51,7 @@ struct SettingsTabView: View {
 
                     NavigationLink {
                         SavedKeysView(model: model)
+                            .disabled(!model.isOperationIdle)
                     } label: {
                         Label {
                             HStack {
@@ -66,9 +64,38 @@ struct SettingsTabView: View {
                             IconTile(symbol: "key.fill", tint: .orange)
                         }
                     }
+                    .disabled(!model.isOperationIdle)
                 } header: {
                     Text("外观与安全")
                 }
+
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { model.batteryProtection == .enabled },
+                        set: { model.requestBatteryProtection($0) }
+                    )) {
+                        Label {
+                            Text("低电量保护")
+                        } icon: {
+                            IconTile(symbol: "battery.25", tint: model.batteryProtection == .enabled ? .green : .orange)
+                        }
+                    }
+                    .disabled(model.vehicleSession == nil || !model.isOperationIdle || model.confirm != nil)
+                    .accessibilityIdentifier("lowBatteryProtection")
+                } header: {
+                    Text("写入保护")
+                } footer: {
+                    if model.batteryProtection == .enabled {
+                        Text("车辆电量不高于 \(FirmwareWriteBattery.cutoff)% 时，禁止写入 DIS、TFT、电池档位和诊断寄存器。连接车辆并完成认证后可调整。")
+                    } else {
+                        Text(model.batteryProtection.warning + "断开后自动恢复保护。")
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                #if THEME_STORE
+                MarketCoverSettings()
+                #endif
 
                 Section {
                     NavigationLink {
@@ -108,6 +135,7 @@ struct SettingsTabView: View {
                             IconTile(symbol: "checkmark.seal", tint: model.selfTestOK == false ? .red : .green)
                         }
                     }
+                    .disabled(!model.isOperationIdle)
 
                     if !model.selfTestLines.isEmpty {
                         VStack(alignment: .leading, spacing: 3) {
@@ -124,7 +152,7 @@ struct SettingsTabView: View {
                 }
 
                 Section {
-                    LabeledRow("应用名称", value: "NinebotDebug")
+                    LabeledRow("应用名称", value: RootView.appTitle)
                     LabeledRow("版本", value: installedVersion?.label ?? "未知")
 
                     NavigationLink {
@@ -145,8 +173,62 @@ struct SettingsTabView: View {
             .navigationTitle("设置与日志")
         }
     }
+}
 
-    private func updateBanner(_ update: ReleaseUpdate, version: AppVersion, url: URL) -> some View {
+#if THEME_STORE
+private struct MarketCoverSettings: View {
+    @State private var size: Int64?
+    @State private var clearing = false
+    @State private var message = ""
+
+    var body: some View {
+        Section {
+            HStack {
+                Label {
+                    Text("主题封面缓存")
+                } icon: {
+                    IconTile(symbol: "photo.on.rectangle", tint: .indigo)
+                }
+                Spacer()
+                Text(size.map { $0 == 0 ? "0 字节" : ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "—")
+                    .foregroundStyle(.secondary)
+            }
+            Button("清理封面缓存") {
+                clearing = true
+                Task {
+                    do {
+                        try await MarketCoverCache.shared.clear()
+                        size = 0
+                        message = "封面缓存已清理。"
+                    } catch {
+                        size = try? await MarketCoverCache.shared.size()
+                        message = "清理未完成，请稍后重试。"
+                    }
+                    clearing = false
+                }
+            }
+            .disabled(clearing)
+            .accessibilityIdentifier("clearMarketCoverCache")
+        } header: {
+            Text("主题市场")
+        } footer: {
+            Text(message + "已下载的主题和目录会保留。下次打开主题市场时将重新加载封面。")
+        }
+        .task {
+            let current = try? await MarketCoverCache.shared.size()
+            if !Task.isCancelled && !clearing { size = current }
+        }
+    }
+}
+#endif
+
+struct ReleaseUpdateBanner: View {
+    let version: AppVersion
+    let installedVersion: AppVersion?
+    let url: URL
+    let onDismissUpdate: () -> Void
+
+    var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.title2)
@@ -169,7 +251,7 @@ struct SettingsTabView: View {
                 .controlSize(.small)
                 .accessibilityHint("打开 GitHub 发布页")
             Button {
-                onDismissUpdate(update.tagName)
+                onDismissUpdate()
             } label: {
                 Image(systemName: "xmark")
                     .foregroundStyle(.secondary)

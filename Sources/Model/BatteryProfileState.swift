@@ -50,31 +50,35 @@ struct BatteryProfileState: Equatable {
         }
     }
 
-    func target(for session: VehicleSession, restore: Bool) -> BfgProfile? {
-        guard session == self.session, Self.canWrite(session), mode != .unknown, let current,
+    func target(for session: VehicleSession, restore: Bool, protection: WriteBatteryProtection = .enabled) -> BfgProfile? {
+        guard session == self.session, Self.canWrite(session), let current,
+              protection == .disabled || mode != .unknown,
               let target = restore ? backup : selected, target != current else { return nil }
         return target
     }
 
     // 在真正发送前比对新读数。后续读取和重复修改不得覆盖本次连接的第一份备份。
-    mutating func prepareWrite(actual: BfgProfile, soc: Int?, session: VehicleSession, connection: UUID) throws {
+    mutating func prepareWrite(actual: BfgProfile, soc: Int?, session: VehicleSession, connection: UUID,
+                               protection: WriteBatteryProtection = .enabled) throws {
         guard self.session == session, Self.canWrite(session), session.generation == connection else {
             throw BLEError.message("车辆或连接已改变。请重新读取电池档位。")
         }
-        guard mode != .unknown else {
-            throw BLEError.message("通信状态未验证，请重新读取电池档位。")
-        }
-        readings.values[.soc] = soc
-        guard let percentage = readings.soc else {
-            throw BLEError.message("无法确认计量模块电量，请重新读取电池档位。")
-        }
-        guard percentage > FirmwareWriteBattery.cutoff else {
-            throw BLEError.message("计量模块电量为 \(percentage)%，请充电至高于 \(FirmwareWriteBattery.cutoff)% 后再设置电池档位。")
-        }
         guard current == actual else {
-            // 档位意外改变时，先前读数不能用来确认新档位的通信状态。
-            record(actual, readings: BfgReadings(), for: session)
-            throw BLEError.message("车辆上的电池档位已变为 \(actual.label)。请核对后重新选择。")
+            // 档位突变不能当成单纯的计量模块缺值。两种模式都须重新读取。
+            invalidateReading()
+            throw BLEError.message("车辆上的电池档位已变为 \(actual.label)。请重新读取后再选择。")
+        }
+        if protection == .enabled {
+            guard mode != .unknown else {
+                throw BLEError.message("通信状态未验证，请重新读取电池档位。")
+            }
+            readings.values[.soc] = soc
+            guard let percentage = readings.soc else {
+                throw BLEError.message("无法确认计量模块电量，请重新读取电池档位。")
+            }
+            guard percentage > FirmwareWriteBattery.cutoff else {
+                throw BLEError.message("计量模块电量为 \(percentage)%，请充电至高于 \(FirmwareWriteBattery.cutoff)% 后再设置电池档位。")
+            }
         }
         if backup == nil { backup = actual }
         invalidateReading()
@@ -101,9 +105,13 @@ struct BatteryProfileConfirmation: Identifiable {
     let current: BfgProfile
     let target: BfgProfile
     let restore: Bool
+    let protection: WriteBatteryProtection
 
-    init?(_ selection: BatteryProfileState, session: VehicleSession, restore: Bool) {
-        guard let current = selection.current, let target = selection.target(for: session, restore: restore) else { return nil }
+    init?(_ selection: BatteryProfileState, session: VehicleSession, restore: Bool,
+          protection: WriteBatteryProtection = .enabled) {
+        guard let current = selection.current,
+              let target = selection.target(for: session, restore: restore, protection: protection) else { return nil }
+        self.protection = protection
         self.selection = selection
         self.session = session
         self.current = current

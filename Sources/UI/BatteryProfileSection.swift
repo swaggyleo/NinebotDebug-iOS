@@ -9,6 +9,7 @@ struct BatteryProfileSection: View {
             if let session = model.vehicleSession {
                 let state = model.batteryProfile
                 let writable = BatteryProfileState.canWrite(session)
+                let protection = model.batteryProtection
                 if state.session == session, let current = state.current, let selected = state.selected {
                     LabeledRow("当前档位", value: current.label)
                     readings(state)
@@ -46,12 +47,16 @@ struct BatteryProfileSection: View {
                 HStack(spacing: 18) {
                     Button("读取") { model.readBatteryProfile() }
                     if writable {
-                        Button("恢复") { confirmation = BatteryProfileConfirmation(state, session: session, restore: true) }
-                            .disabled(model.selfTestOK != true || state.target(for: session, restore: true) == nil)
+                        Button("恢复") {
+                            confirmation = BatteryProfileConfirmation(state, session: session, restore: true, protection: protection)
+                        }
+                        .disabled(model.selfTestOK != true || state.target(for: session, restore: true, protection: protection) == nil)
                         Spacer()
-                        Button("写入") { confirmation = BatteryProfileConfirmation(state, session: session, restore: false) }
-                            .font(.body.weight(.semibold))
-                            .disabled(model.selfTestOK != true || state.target(for: session, restore: false) == nil)
+                        Button("写入") {
+                            confirmation = BatteryProfileConfirmation(state, session: session, restore: false, protection: protection)
+                        }
+                        .font(.body.weight(.semibold))
+                        .disabled(model.selfTestOK != true || state.target(for: session, restore: false, protection: protection) == nil)
                     }
                 }
                 .buttonStyle(.borderless)
@@ -61,11 +66,14 @@ struct BatteryProfileSection: View {
             if let session = model.vehicleSession {
                 if !BatteryProfileState.canWrite(session) {
                     Text("该车辆仅支持读取电池档位。")
+                } else if model.selfTestOK != true {
+                    Text("协议自检通过后可写入或恢复。")
+                } else if model.batteryProtection == .disabled {
+                    Text(model.batteryProtection.warning + "请按电池铭牌选择。断开后备份清除。")
+                        .foregroundStyle(.orange)
                 } else if model.batteryProfile.current != nil && model.batteryProfile.mode == .unknown {
                     Text("未能确认计量模块电量，已禁止写入和恢复。请重新读取。")
                         .foregroundStyle(.orange)
-                } else if model.selfTestOK != true {
-                    Text("协议自检通过后可写入或恢复。")
                 } else {
                     Text("请按电池铭牌选择。写入和恢复时车辆电量须高于 \(FirmwareWriteBattery.cutoff)%。恢复使用本次连接首次写入前的档位，断开后备份清除。")
                 }
@@ -112,6 +120,9 @@ private struct BatteryProfileConfirmSheet: View {
         CompatNavigationStack {
             Form {
                 Section {
+                    if request.protection == .disabled {
+                        Text(request.protection.warning).foregroundStyle(.orange)
+                    }
                     LabeledRow("车辆", value: request.session.serial)
                     LabeledRow("当前档位", value: request.current.label)
                     LabeledRow("目标档位", value: request.target.label)

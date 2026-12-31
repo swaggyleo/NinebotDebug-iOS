@@ -6,6 +6,16 @@ SwiftUI 界面 + CoreBluetooth，协议层（Encryption2 / TEA / IAP）与 Java 
 > ⚠️ 这是会写车辆固件的工具。刷错板型、写错包或中途断电都可能让仪表无法启动。
 > 请只在自有车辆、可回滚的前提下使用，并遵守当地关于电动自行车限速的法规。
 
+## 当前分支 · 普通版 2.9.1（Build 158）
+
+本分支同步 [huajiaoshu520/NinebotDebug-iOS 普通版](https://github.com/huajiaoshu520/NinebotDebug-iOS/tree/2f19f8cf0b7aba1031a85cb7dca50c92a1a932ff)。沿用上游的 Wi-Fi、蓝牙、升级校验和固件下载流程。保留本分支的图标和静态启动图，启动后直接进入首页。
+
+- 使用默认的 `project.yml` 构建。GitHub Actions、Codemagic 和本地脚本均仅打包普通版。
+- 首次使用请先联网下载并核对所需固件，再接入仪表热点。普通版使用上游共用目录，隐藏商城条目。
+- 旧版 Build 129–134 的界面、测速和实验性传输改动已停用。本分支的定制构建尚未实车验证。
+
+以下为旧版说明及历史记录。当前固件清单和校验值以 [固件目录](Resources/FirmwareIndex/catalog.json) 为准。
+
 ## 目录结构
 
 ```

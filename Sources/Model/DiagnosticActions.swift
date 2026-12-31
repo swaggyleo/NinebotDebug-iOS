@@ -6,11 +6,15 @@ extension AppModel {
         diagnosticReply = ""
         diagnosticStatus = ""
         if frame.isWrite {
+            let protection = batteryProtection
             confirm = ConfirmState(
                 title: "确认写入单个寄存器",
-                message: "车辆 \(session.serial)\n\(frame.address)\n\(Hex.spaced(frame.bytes))\n\n写错寄存器可能导致仪表异常或车辆无法正常使用。仅在车辆停稳并已确认寄存器用途和值时操作。",
+                message: protection.confirmationPrefix + "车辆 \(session.serial)\n\(frame.address)\n\(Hex.spaced(frame.bytes))\n\n写错寄存器可能导致仪表异常或车辆无法正常使用。仅在车辆停稳并已确认寄存器用途和值时操作。",
                 confirmLabel: "确认写入", destructive: true,
-                onConfirm: { [weak self] in self?.runDiagnostic(frame, session: session) }
+                onConfirm: { [weak self] in
+                    guard let self, self.batteryProtection == protection else { return }
+                    self.runDiagnostic(frame, session: session)
+                }
             )
         } else {
             runDiagnostic(frame, session: session)
@@ -29,7 +33,10 @@ extension AppModel {
                     let battery = try await client.readVehicleBattery(for: session.deviceID,
                                                                        expectedConnection: session.generation)
                     do {
-                        _ = try FirmwareWriteBattery.checkedPercentage(battery.percentage)
+                        let percent = try FirmwareWriteBattery.checkedPercentage(battery.percentage, protection: batteryProtection)
+                        if batteryProtection == .disabled {
+                            appendLog("[DBG] 车辆电量 \(percent)%，本次连接已关闭低电量保护")
+                        }
                     } catch FirmwareWriteBattery.CheckError.tooLow(let percent) {
                         throw BLEError.message("车辆电量为 \(percent)%，请充电至高于 \(FirmwareWriteBattery.cutoff)% 后再写入寄存器。")
                     } catch {

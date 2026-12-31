@@ -23,6 +23,15 @@ struct F2ZLightingView: View {
         Input(config: config, profile: model.profile, serial: model.identity?.serial, session: model.vehicleSession)
     }
 
+    private var lightingBase: FirmwareEntry? {
+        model.firmwareEntries.first { $0.isBase && !$0.history && $0.sha256 == F2ZLightingGenerator.baseHash }
+    }
+
+    private var baseReady: Bool {
+        guard let lightingBase else { return false }
+        return model.firmwareState(lightingBase) == "OK"
+    }
+
     private var currentPackage: CustomFirmware? {
         guard let generated, generated.input == input, model.canPrepareF2ZLighting else { return nil }
         return generated.firmware
@@ -39,8 +48,19 @@ struct F2ZLightingView: View {
                     Text("请确认已选 F2z 110 Max，当前车辆匹配且没有其他操作。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                if let lightingBase {
+                    if baseReady {
+                        Label("灯效底包已校验", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline).foregroundStyle(.green)
+                    } else {
+                        FirmwarePrerequisiteButton(model: model, entry: lightingBase)
+                            .disabled(!model.canPrepareF2ZLighting || requestID != nil)
+                    }
+                } else {
+                    Text("当前目录未提供匹配的灯效底包。").font(.footnote).foregroundStyle(.secondary)
+                }
             } footer: {
-                Text("版本六底包由春知寒整理提供。可离线生成，填入 DIS 后仍需回到首页认证并确认写入。")
+                Text("版本六底包由春知寒整理提供。首次下载后可离线生成或导入灯效包。填入 DIS 后仍需回到首页认证并确认写入。")
             }
 
             Section {
@@ -113,7 +133,7 @@ struct F2ZLightingView: View {
                     Label("生成灯效固件包", systemImage: "shippingbox")
                 }
             }
-            .disabled(!model.canPrepareF2ZLighting || requestID != nil)
+            .disabled(!baseReady || !model.canPrepareF2ZLighting || requestID != nil)
 
             if let firmware = currentPackage {
                 VStack(alignment: .leading, spacing: 6) {
@@ -153,7 +173,7 @@ struct F2ZLightingView: View {
     }
 
     private func generate() {
-        guard model.canPrepareF2ZLighting, requestID == nil else { return }
+        guard baseReady, model.canPrepareF2ZLighting, requestID == nil else { return }
         let id = UUID()
         let snapshot = input
         requestID = id

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 直接对比内置的明文固件，逐字节说明各变体到底改了什么。
+/// 只对比大小和明文摘要均符合目录的 DIS 文件。
 enum FirmwareDiff {
 
     struct Sample: Identifiable {
@@ -22,31 +22,29 @@ enum FirmwareDiff {
     }
 
     static func compareAll(profile: FirmwareProfile) -> [Comparison] {
-        guard let baseAsset = FirmwareCatalog.stock(for: profile) else {
+        let entries = FirmwareIndex.local().entries(for: profile).filter { !$0.history && !$0.isBase }
+        guard let stock = entries.first(where: { $0.writeKind == .disStock }) else {
             return [Comparison(title: "无法对比固件", baseName: "", variantName: "",
                                summary: "此方案暂无原厂包", runs: [], samples: [], failed: true)]
         }
-        guard case .plainDIS = baseAsset.storage else {
-            return [Comparison(title: "无法对比固件", baseName: baseAsset.fileName, variantName: "",
-                               summary: "原厂包未通过封装校验，无法对比明文", runs: [], samples: [], failed: true)]
-        }
-        guard let base = FirmwareCatalog.readBundled(baseAsset.bundledFileName) else {
-            return [Comparison(title: "无法读取基线", baseName: "", variantName: "",
-                               summary: "内置固件缺失", runs: [], samples: [], failed: true)]
-        }
+        return compare(base: stock.asset, variants: entries.filter { $0.id != stock.id }.map(\.asset))
+    }
 
-        var variants: [(String, FirmwareAsset)] = []
-        if let speed = FirmwareCatalog.speed(for: profile), speed.fileName != baseAsset.fileName {
-            let title = profile.manualFirmwareWriteNote == nil ? "显示解锁" : speed.label
-            variants.append((title, speed))
+    private static func verifiedPlaintext(_ asset: FirmwareAsset) -> Data? {
+        guard case .plainDIS = asset.storage, let data = FirmwareFiles.read(asset),
+              (try? FirmwareCatalog.verifiedBIN(asset, data: data)) != nil else { return nil }
+        return data
+    }
+
+    static func compare(base baseAsset: FirmwareAsset, variants: [FirmwareAsset]) -> [Comparison] {
+        guard let base = verifiedPlaintext(baseAsset) else {
+            return [Comparison(title: "无法读取基线", baseName: baseAsset.fileName, variantName: "",
+                               summary: "请下载并校验原厂 DIS 后再对比。", runs: [], samples: [], failed: true)]
         }
-        if let v = FirmwareCatalog.voltage(for: profile, stock: true) { variants.append(("原厂 + 时间电压", v)) }
-        if let v = FirmwareCatalog.voltage(for: profile, stock: false) { variants.append(("显示解锁 + 时间电压", v)) }
-        if let v = FirmwareCatalog.rescue(for: profile) { variants.append(("救砖包", v)) }
-        if let v = FirmwareCatalog.tft(for: profile) { variants.append(("TFT", v)) }
 
         var results: [Comparison] = []
-        for (title, asset) in variants {
+        for asset in variants {
+            let title = asset.label
             guard case .plainDIS = asset.storage else {
                 let message = asset.storage == .encryptedTFT
                     ? "TFT 和 DIS 属于不同板卡，无法逐字节比较。"
@@ -55,9 +53,9 @@ enum FirmwareDiff {
                                           summary: message, runs: [], samples: [], failed: false))
                 continue
             }
-            guard let variant = FirmwareCatalog.readBundled(asset.bundledFileName) else {
+            guard let variant = verifiedPlaintext(asset) else {
                 results.append(Comparison(title: title, baseName: baseAsset.fileName, variantName: asset.fileName,
-                                          summary: "文件缺失", runs: [], samples: [], failed: true))
+                                          summary: "请下载并校验此固件后再对比。", runs: [], samples: [], failed: true))
                 continue
             }
             results.append(diff(title: title, baseName: baseAsset.fileName, variantName: asset.fileName,
@@ -96,7 +94,7 @@ enum FirmwareDiff {
 
         let samples = runs.prefix(3).map { range -> Sample in
             let from = max(0, range.lowerBound - 6)
-            let to = min(a.count - 1, range.upperBound + 6)
+            let to = min(a.count - 1, range.upperBound + 6, from + 63)
             let baseHex = a[from...to].map { String(format: "%02X", $0) }.joined(separator: " ")
             let variantHex = b[from...to].map { String(format: "%02X", $0) }.joined(separator: " ")
             return Sample(offset: from, baseHex: baseHex, variantHex: variantHex)

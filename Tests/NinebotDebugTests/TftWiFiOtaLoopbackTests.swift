@@ -231,39 +231,6 @@ final class TftWiFiOtaLoopbackTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), run.timing.beginTimeout + 5)
     }
 
-    func testPosixTcpConnectionLoopbackTransfer() async throws {
-        let server = try DashServer()
-        let port = try await server.start()
-        defer { server.stop() }
-        let firmware = Reference.firmware(count: 260 * TftWiFiOta.packetSize)
-        let run = TransferRun()
-        let connection = PosixTcpConnection(host: "127.0.0.1", port: Int(port),
-                                            connectTimeout: 5, sendTimeout: 5)
-        try await TftWiFiOTAClient.transfer(firmware: firmware, connection: connection,
-                                            timing: .production, events: run.clientEvents)
-        server.inspect { assertDelivered(firmware, to: $0) }
-    }
-
-    func testPosixCloseWhileReceivingIsIdempotent() async throws {
-        let silent = SilentServer(listener: try NWListener(using: .tcp, on: .any),
-                                  queue: DispatchQueue(label: "tests.posix.close"))
-        let port = try await silent.start()
-        defer { silent.stop() }
-        for _ in 0..<12 {
-            let socket = PosixTcpConnection(host: "127.0.0.1", port: Int(port))
-            try await socket.open()
-            let pending = Task { await socket.receive(timeout: 2) }
-            try await Task.sleep(nanoseconds: 5_000_000)
-            DispatchQueue.concurrentPerform(iterations: 4) { _ in socket.close() }
-            let result = await pending.value
-            XCTAssertEqual(result, .closed(nil))
-            do {
-                try await socket.open()
-                XCTFail("已关闭的连接不得复用")
-            } catch is CancellationError {}
-        }
-    }
-
     /// 只收不应的服务
     private final class SilentServer {
         private let listener: NWListener

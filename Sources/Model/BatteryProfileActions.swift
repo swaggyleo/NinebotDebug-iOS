@@ -16,8 +16,8 @@ extension AppModel {
     func confirmBatteryProfileWrite(_ request: BatteryProfileConfirmation) {
         let session = request.session
         guard vehicleSession == session, isOperationIdle, selfTestOK == true,
-              batteryProfile == request.selection,
-              batteryProfile.target(for: session, restore: request.restore) == request.target else {
+              batteryProfile == request.selection, batteryProtection == request.protection,
+              batteryProfile.target(for: session, restore: request.restore, protection: request.protection) == request.target else {
             alert = AlertState(title: "未\(request.action)电池档位", message: "连接、档位或操作状态已改变。请重新读取并确认。")
             return
         }
@@ -88,7 +88,7 @@ extension AppModel {
         let reading = try await client.readVehicleBattery(for: session.deviceID, expectedConnection: session.generation)
         let percentage: Int
         do {
-            percentage = try FirmwareWriteBattery.checkedPercentage(reading.percentage)
+            percentage = try FirmwareWriteBattery.checkedPercentage(reading.percentage, protection: request.protection)
         } catch FirmwareWriteBattery.CheckError.tooLow(let percent) {
             throw BLEError.message("车辆电量为 \(percent)%，请充电至高于 \(FirmwareWriteBattery.cutoff)% 后再设置电池档位。")
         } catch {
@@ -97,12 +97,14 @@ extension AppModel {
         let connection = reading.connection
         let actual = try await fetchBatteryProfile(session, connection: connection)
         guard vehicleSession == session, selfTestOK == true,
-              batteryProfile.current == request.current,
-              batteryProfile.target(for: session, restore: request.restore) == target else {
+              batteryProfile.current == request.current, batteryProtection == request.protection,
+              batteryProfile.target(for: session, restore: request.restore, protection: request.protection) == target else {
             throw BLEError.message("车辆或档位已改变，请重新读取。")
         }
         let previous = batteryProfile.readings
-        try batteryProfile.prepareWrite(actual: actual, soc: refreshed.soc, session: session, connection: connection)
+        try batteryProfile.prepareWrite(actual: actual, soc: refreshed.soc, session: session, connection: connection,
+                                        protection: request.protection)
+        if request.protection == .disabled { appendLog("[BFG] 本次连接已关闭低电量保护") }
         appendLog("[BFG] 电量 \(percentage)%，原档位 \(actual.label)，目标 \(target.label)")
         batteryProfile.activity = "正在写入电池档位…"
         do {

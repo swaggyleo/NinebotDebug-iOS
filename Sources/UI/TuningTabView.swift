@@ -13,8 +13,9 @@ struct TuningTabView: View {
         model.connected && model.authenticated && model.isOperationIdle
     }
 
-    private func canWrite(_ kind: WriteKind) -> Bool {
-        readingFirmware == nil && model.isOperationIdle && model.writeRestriction(kind) == nil
+    private func canWrite(_ kind: WriteKind, entry: FirmwareEntry) -> Bool {
+        readingFirmware == nil && model.canManageFirmware && model.canUseMz3Display &&
+            model.writeRestriction(kind, entry: entry) == nil
     }
 
     var body: some View {
@@ -75,7 +76,7 @@ struct TuningTabView: View {
 
                 if model.profile == .mz3_30 {
                     Section {
-                        mz3Section.disabled(!model.canUseMz3Display)
+                        mz3Section
                     } header: {
                         Text("MZ3 表显")
                     }
@@ -94,6 +95,7 @@ struct TuningTabView: View {
                     Text("车机诊断")
                 }
             }
+            .disabled(model.writingFirmware || model.preparingTFT)
             .navigationTitle("车辆调校")
         }
     }
@@ -453,7 +455,7 @@ struct TuningTabView: View {
                     IconTile(symbol: "speedometer")
                 }
             }
-            .disabled(model.busy || model.extraBusy)
+            .disabled(!model.canUseMz3Display || model.busy || model.extraBusy)
 
             Button { model.toggleMz3Speed() } label: {
                 Label {
@@ -462,55 +464,154 @@ struct TuningTabView: View {
                     IconTile(symbol: "arrow.triangle.2.circlepath")
                 }
             }
-            .disabled(model.busy || model.extraBusy || model.mz3SpeedDisplay == nil)
+            .disabled(!model.canUseMz3Display || model.busy || model.extraBusy || model.mz3SpeedDisplay == nil)
 
-            Button {
-                model.requestWrite(.mz3SpeedToggleFirmware)
-            } label: {
-                HStack(spacing: 10) {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("写入可控速度显示 DIS")
-                            Text(FirmwareCatalog.mz3SpeedToggle.fileName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    } icon: {
-                        IconTile(symbol: "arrow.down.doc")
-                    }
-                    Spacer(minLength: 6)
-                    FirmwareCheckBadge(status: model.checks[FirmwareCatalog.mz3SpeedToggle.fileName])
-                }
-            }
-            .disabled(!canWrite(.mz3SpeedToggleFirmware))
-
-            Button {
-                model.requestWrite(.mz3TftEgg)
-            } label: {
-                HStack(spacing: 10) {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("写入 TFT 彩蛋版 v607")
-                            Text(FirmwareCatalog.mz3TftEgg.fileName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    } icon: {
-                        IconTile(symbol: "sparkles")
-                    }
-                    Spacer(minLength: 6)
-                    FirmwareCheckBadge(status: model.checks[FirmwareCatalog.mz3TftEgg.fileName])
-                }
-            }
-            .disabled(!canWrite(.mz3TftEgg))
+            mz3FirmwareButton(.mz3SpeedToggleFirmware, symbol: "arrow.down.doc")
+            mz3FirmwareButton(.mz3TftEgg, symbol: "sparkles")
 
             if !model.canUseMz3Display {
-                Text("连接并认证匹配的 MZ3 30 后才能操作。")
+                Text("可提前下载固件。读取、切换表显或写入前，请连接并认证匹配的 MZ3 30。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    @ViewBuilder
+    private func mz3FirmwareButton(_ kind: WriteKind, symbol: String) -> some View {
+        if let entry = model.firmwareEntries.first(where: { !$0.history && $0.writeKind == kind }) {
+            let state = model.firmwareState(entry)
+            if state == "OK" {
+                Button {
+                    model.requestWrite(kind, entry: entry)
+                } label: {
+                    HStack(spacing: 10) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("写入 \(entry.label)")
+                                Text(entry.file).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        } icon: {
+                            IconTile(symbol: symbol)
+                        }
+                        Spacer(minLength: 6)
+                        FirmwareCheckBadge(status: state)
+                    }
+                }
+                .disabled(!canWrite(kind, entry: entry))
+            } else {
+                FirmwarePrerequisiteButton(model: model, entry: entry)
+                    .disabled(readingFirmware != nil)
+            }
+        }
+    }
+}
+
+private struct VehicleSafetyBannerCard: View {
+    @ObservedObject var model: AppModel
+    let onGoToConnect: () -> Void
+
+    private var needsProfileReview: Bool {
+        model.selectedProfileNotice != nil
+    }
+
+    private var badgeText: String {
+        if !model.connected { return "未连接" }
+        if !model.authenticated { return "待认证" }
+        if needsProfileReview { return "需核对车型" }
+        return "已认证"
+    }
+
+    private var badgeColor: Color {
+        if !model.connected { return .secondary }
+        if !model.authenticated || needsProfileReview { return .orange }
+        return .green
+    }
+
+    private var shieldSymbol: String {
+        if !model.connected { return "bolt.horizontal.circle" }
+        if !model.authenticated { return "lock.shield" }
+        if needsProfileReview { return "exclamationmark.shield.fill" }
+        return "checkmark.shield.fill"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(badgeColor.opacity(0.13))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: shieldSymbol)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(badgeColor)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(model.connected ? model.deviceTitle : "未连接车辆")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if let serial = model.identity?.serial {
+                        Text(VehicleModelCatalog.visibleDeviceName(serial))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(model.connected ? "请先在「刷机」页完成认证" : "连接并认证后解锁安全调校")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 4)
+                StatusPill(text: badgeText, color: badgeColor)
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Text("目标车型")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(model.profile.rawValue)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.secondary.opacity(0.12))
+                    )
+                Spacer(minLength: 4)
+                if !model.authenticated {
+                    Button("去认证") { onGoToConnect() }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                } else if !needsProfileReview {
+                    Text("请核对板型和版本")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let warning = model.selectedProfileNotice {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text(warning)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.orange.opacity(0.12))
+                )
+            }
+        }
+        .padding(.vertical, 4)
     }
 }

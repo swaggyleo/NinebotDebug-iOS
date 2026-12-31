@@ -2,6 +2,43 @@ import XCTest
 @testable import NinebotDebug
 
 final class BundledTFTTests: XCTestCase {
+    func testTFTVersionGroupsCoverOnlyBundledTFTsInCatalogOrder() {
+        let versions: [FirmwareProfile: [String]] = [
+            .mmax2: ["2.6.2", "2.5.17"], .mzmix2024: ["341"], .untested: ["341"],
+            .f2z110: ["342"], .mz3_30: ["607"], .mzmax2025: ["607"],
+            .fz3_110: ["607"], .fz330: ["2.5.15"]
+        ]
+        for profile in FirmwareProfile.allCases {
+            let groups = FirmwareCatalog.tftGroups(for: profile)
+            XCTAssertEqual(groups.map(\.version), versions[profile] ?? [], profile.rawValue)
+            XCTAssertTrue(groups.allSatisfy { !$0.assets.isEmpty }, profile.rawValue)
+            let assets = groups.flatMap(\.assets)
+            let expected = FirmwareCatalog.assets(for: profile).filter { $0.storage == .encryptedTFT }
+            XCTAssertEqual(assets.map(\.fileName), expected.map(\.fileName), profile.rawValue)
+            XCTAssertEqual(Set(assets.map(\.fileName)).count, assets.count, profile.rawValue)
+            XCTAssertEqual(assets.map(\.sha256), expected.map(\.sha256), profile.rawValue)
+        }
+    }
+
+    func testTFTGroupsKeepReferencePackagesAndSharedAliasesSeparate() {
+        let groups = FirmwareCatalog.tftGroups(for: .mmax2)
+        let v262 = [FirmwareCatalog.mmax2TftStock.fileName, FirmwareCatalog.mmax2TftCardToggle262.fileName]
+        let v257 = [FirmwareCatalog.mmax2TftReference.fileName, FirmwareCatalog.mmax2TftCardToggle.fileName]
+        #if THEME_STORE && !NTM_LOCAL
+        let expected = [v262 + [FirmwareCatalog.mmax2TftMarket8_262.fileName],
+                        v257 + [FirmwareCatalog.mmax2TftMarket8_257.fileName]]
+        #else
+        let expected = [v262, v257]
+        #endif
+        XCTAssertEqual(groups.map { $0.assets.map(\.fileName) }, expected)
+        for profile in [FirmwareProfile.fz330, .fz3_110, .mzmax2025, .mz3_30] {
+            let stock = FirmwareCatalog.tftGroups(for: profile).first?.assets.first
+            XCTAssertEqual(stock?.sha256, FirmwareCatalog.mz3StockTft.sha256, profile.rawValue)
+        }
+        let mix = FirmwareCatalog.tftGroups(for: .mzmix2024).flatMap(\.assets)
+        XCTAssertFalse(mix.contains { $0.fileName == FirmwareCatalog.lightingFirmwareV14.fileName })
+    }
+
     func testAllTFTWriteActionsReturnOriginalBINIncludingAliases() throws {
         var names = Set<String>()
         for profile in FirmwareProfile.allCases {
@@ -23,8 +60,200 @@ final class BundledTFTTests: XCTestCase {
                 XCTAssertEqual(output, original, asset.label)
             }
         }
-        XCTAssertEqual(names.count, 11)
+        #if THEME_STORE && !NTM_LOCAL
+        XCTAssertEqual(names.count, 14)
+        #else
+        XCTAssertEqual(names.count, 12)
+        #endif
     }
+
+    func testBuild135ImportsStayIdentifiableAfterRawUpgrade() throws {
+        for (version, hash) in [
+            ("2.5.17", "424e1af10496fe113c000ad532547d97b43a8e0518eef385fc471c2c4ff6cbb0"),
+            ("2.6.2", "64001b832cec642ca7d472013cc46d6f604f054a578338b93f44d39d13ebfa1a")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains("Build 135"))
+            XCTAssertFalse(label.contains("RAW"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+        }
+    }
+
+    func testBuild136ImportsKeepTheirVersionAndBoardRestrictions() throws {
+        for (version, hash) in [
+            ("2.6.2", "8b160bc7a4ef75cdf92fb4400e644e260b2a65fe68037cf05b97cbaa8141eaa9"),
+            ("2.5.17", "aa391bca03a6831585594d67d9e5ae29f5bc3f33780d4ed37277bbabaec86e50")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains("Build 136"))
+            XCTAssertFalse(label.contains("Build 137"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+        }
+    }
+
+    func testBuild137ImportsKeepTheirVersionAndBoardRestrictions() throws {
+        for (version, hash) in [
+            ("2.6.2", "7c03b3647d65465dc308428686c596fbc47f528792c32c876d8a023ed9f88648"),
+            ("2.5.17", "72c9fb6cea35c811f83238b106c04c554511f5772b1320ee0605f61a55782638")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains("Build 137"))
+            XCTAssertFalse(label.contains("Build 143"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+        }
+    }
+
+    func testBuild143ImportsKeepTheirVersionAndBoardRestrictions() throws {
+        for (version, hash) in [
+            ("2.6.2", "2d31ee28bb4e5b025a59c6a03a95e39bcfa4e9fe01fff059911ca255c9d47af0"),
+            ("2.5.17", "9d313e56fc0e9456d74b6ba59518aa64e7898ae8ef6fe99a579ade4a9acbaaa5")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains("Build 143"))
+            XCTAssertFalse(label.contains("Build 144"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+        }
+    }
+
+    func testBuild144ImportsKeepTheirVersionAndBoardRestrictions() throws {
+        for (version, hash) in [
+            ("2.5.17", "a2013398b03dfe53fea980af3e5b6ef0627c9795f630907790056febde5921c2"),
+            ("2.6.2", "dbc3f004b975d2d14746fe182c3c307f89134810c1a1233c03774f3838c66cbc")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains("Build 144"))
+            XCTAssertFalse(label.contains("Build 145"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+        }
+    }
+
+    func testBuild145ImportsKeepTheirVersionAndBoardRestrictions() throws {
+        for (version, hash) in [
+            ("2.5.17", "cbac645facd4864eebe5fa789420b7e817248196a7e7ef1c44331c864888e62f"),
+            ("2.6.2", "92ee4314c52c1ee4ad3756b6a13fa3f9c089fb6d6fa09346b869d5822ef9d05e")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains("Build 145"))
+            XCTAssertFalse(label.contains("Build 146"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+        }
+    }
+
+    func testBuild146ImportsKeepTheirVersionAndBoardRestrictions() throws {
+        for (version, hash) in [
+            ("2.5.17", "cb057a56ed68b1ee4449308382d392060e2ecbe8f7b04e1bd36ca27bbe2d9edf"),
+            ("2.6.2", "ac8a19a9165fe2c6ccde742857f5638b17990fbb19fa21b605de60a221a4cc50")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains("Build 146"))
+            XCTAssertFalse(label.contains("Build 147"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+        }
+    }
+
+    func testBuild147ImportsKeepTheirVersionAndBoardRestrictions() throws {
+        for (version, hash) in [
+            ("2.5.17", "79464a84ef718982592a28217004d42362c61c064481a814802c04edf773412f"),
+            ("2.6.2", "c6cb3f67681bed8a73050f53180764e2a4c8f34a65831868eaf2641c8ba831c3")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains("Build 147"))
+            XCTAssertFalse(label.contains("Build 148"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+        }
+    }
+
+    func testBuild148ImportedTFTKeepsItsOriginalLabelAndBoard() throws {
+        let digest = "1b39c1a74a1e16cade256b6060e93fdf498a9790b1d36d577eda161be1882479"
+        let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: digest, isTFT: true))
+        XCTAssertTrue(label.contains("2.6.2") && label.contains("Build 148"))
+        XCTAssertFalse(label.contains("Build 149"))
+        XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: digest, isTFT: false))
+    }
+
+    func testPreviousPageImportsKeepVersionAndBoardChecks() throws {
+        for (version, digest, build) in [
+            ("2.6.2", "8dc3b83b9bdb56d9e8cee06d0f5092bb26edb3e87670b8cfbe910b53600aae4c", "Build 154"),
+            ("2.5.17", "668bdcb507b77eb29bec291f71ae6b91641382ea4346b84a00d50a6a2701f221", "Build 153"),
+            ("2.6.2", "d3d10f1749a4f308e9080218a7a5c7f2719ff1ed834ef7b73e1ee6da243c0aa1", "Build 153"),
+            ("2.5.17", "4b9057d26f88649af37e6da64ca624bfca8007cbbba9d6fba8e57af017f564de", "Build 152"),
+            ("2.6.2", "7d3a8789f93c59d982180d895a0af07f02fb908f42a1185e0545725b1ab16f7e", "Build 152"),
+            ("2.5.17", "470c309f5cff674cd2a99f1c670d0f27d295a1546356167fd55073327b091678", "Build 151"),
+            ("2.6.2", "a69b955b2a567634725816b342e7bcd4a116d27f5a2cf07d6f7f0c0c10f565d5", "Build 151"),
+            ("2.5.17", "a8a03a2e05664f8650f32f9dbb950e5c5040fa84ffb09a80afbe659ce6a1bd17", "Build 150"),
+            ("2.6.2", "d8205ebf727d6488b3852edf9f69cab05ecb605b9f7ba9eab3429c04e49480e8", "Build 150"),
+            ("2.6.2", "e4cd055d3855b912fb80b77d88ff5b91165bd7b18637cc9d2151597fc0ba6776", "Build 149"),
+            ("2.5.17", "0e85b2fa56531886caee30839edc5c736423f94d023168219161afa7baa0f29a", "Build 148")
+        ] {
+            let label = try XCTUnwrap(FirmwareCatalog.externalFirmwareLabel(sha256: digest, isTFT: true))
+            XCTAssertTrue(label.contains(version) && label.contains(build))
+            XCTAssertFalse(label.contains("Build 155"))
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: digest, isTFT: false))
+        }
+    }
+
+    func testMarket8KnownHashesAndShopOnlyFixtures() throws {
+        let cases: [(FirmwareAsset, String, Int, String)] = [
+            (FirmwareCatalog.mmax2TftMarket8_257, "MMAX2_110P_TFT_v2.5.17_M3_95C_ref_card_toggle_RAW155_Market8_QEMU.bin",
+             4_115_888, "0459c7b8c897e0db94acf1f4d37dda149ac31c575a00bc45f8220ae8611bf5e1"),
+            (FirmwareCatalog.mmax2TftMarket8_262, "MMAX2_110P_TFT_v2.6.2_card_toggle_RAW155_Market8_QEMU.bin",
+             4_081_808, "97571fa70ffdef4886c80ffbcfcc5e2f39fc922f9eed58cab64e0dee733b3b1e")
+        ]
+        for (asset, name, size, hash) in cases {
+            XCTAssertEqual(asset.fileName, name)
+            XCTAssertEqual(asset.sha256, hash)
+            XCTAssertEqual(asset.size, size)
+            XCTAssertTrue(asset.thirdParty)
+            XCTAssertTrue(asset.label.contains("八槽主题上传"))
+            XCTAssertTrue(asset.label.contains("Build 155"))
+            XCTAssertTrue(asset.label.contains("真彩主表＋真彩子页"))
+            XCTAssertTrue(asset.label.contains("投屏小窗"))
+            XCTAssertEqual(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: true), asset.label)
+            XCTAssertThrowsError(try FirmwareCatalog.externalFirmwareLabel(sha256: hash, isTFT: false))
+            let url = Bundle(for: BundledTFTTests.self).url(forResource: name, withExtension: nil, subdirectory: "Market8")
+            #if THEME_STORE && !NTM_LOCAL
+            XCTAssertNotNil(url)
+            XCTAssertEqual(sha256Hex(try FirmwareCatalog.load(asset)), hash)
+            #else
+            XCTAssertNil(url)
+            XCTAssertNil(FirmwareCatalog.readBundled(name))
+            XCTAssertThrowsError(try FirmwareCatalog.load(asset))
+            #endif
+        }
+    }
+
+    #if THEME_STORE && !NTM_LOCAL
+    func testMarket8RenamedFilesAndResumeCannotBeConfusedWithCardOnlyVariants() throws {
+        let cases: [(WriteKind, FirmwareAsset, FirmwareAsset)] = [
+            (.mmax2TftMarket8_257, FirmwareCatalog.mmax2TftMarket8_257, FirmwareCatalog.mmax2TftCardToggle),
+            (.mmax2TftMarket8_262, FirmwareCatalog.mmax2TftMarket8_262, FirmwareCatalog.mmax2TftCardToggle262)
+        ]
+        for (kind, asset, card) in cases {
+            XCTAssertTrue(kind.isTFT)
+            XCTAssertEqual(kind.bundledAsset(for: .mmax2)?.sha256, asset.sha256)
+            for profile in FirmwareProfile.allCases where profile != .mmax2 {
+                XCTAssertNil(kind.bundledAsset(for: profile))
+            }
+            let raw = try FirmwareCatalog.load(asset)
+            let file = try FirmwareCatalog.loadExternal(data: raw, name: card.fileName, isTFT: true)
+            XCTAssertEqual(file.knownLabel, asset.label)
+            XCTAssertEqual(file.isMMAX2Reference, kind == .mmax2TftMarket8_257)
+            XCTAssertEqual(file.isMMAX2Tft262, kind == .mmax2TftMarket8_262)
+            XCTAssertFalse(file.isMMAX2TftStock)
+            XCTAssertThrowsError(try FirmwareCatalog.loadExternal(data: raw, name: card.fileName, isTFT: false))
+            let original = try FirmwareCatalog.loadExternal(data: FirmwareCatalog.load(card), name: asset.fileName, isTFT: true)
+            XCTAssertEqual(original.knownLabel, card.label)
+            let record = FirmwareResume(kind: kind, profile: .mmax2, transport: .wifi, sha256: asset.sha256)
+            let restored = try JSONDecoder().decode(FirmwareResume.self, from: JSONEncoder().encode(record))
+            XCTAssertTrue(restored.matches(customDIS: nil, customTFT: nil))
+            let wrong = FirmwareResume(kind: kind, profile: .mmax2, transport: .wifi, sha256: card.sha256)
+            XCTAssertFalse(wrong.matches(customDIS: nil, customTFT: nil))
+            let manual = FirmwareResume(kind: .customTFT, profile: .mmax2, transport: .wifi, sha256: asset.sha256)
+            XCTAssertTrue(manual.matches(customDIS: nil, customTFT: file))
+            XCTAssertFalse(manual.matches(customDIS: nil, customTFT: original))
+        }
+    }
+    #endif
 
     func testMMAX2StockTFT262RecognizedByContentsAndRestrictedToTFT() throws {
         let asset = try XCTUnwrap(FirmwareCatalog.tft(for: .mmax2))
@@ -40,6 +269,7 @@ final class BundledTFTTests: XCTestCase {
         let raw = try FirmwareCatalog.load(asset)
         let file = try FirmwareCatalog.loadExternal(data: raw, name: "renamed.bin", isTFT: true)
         XCTAssertTrue(file.isMMAX2TftStock)
+        XCTAssertFalse(file.isMMAX2TftCardToggle262)
         XCTAssertTrue(file.containerChecked)
         XCTAssertFalse(file.isMMAX2Reference)
         XCTAssertEqual(file.knownLabel, asset.label)
@@ -51,10 +281,46 @@ final class BundledTFTTests: XCTestCase {
         for old in [FirmwareCatalog.mmax2TftReference, FirmwareCatalog.mmax2TftCardToggle] {
             let renamed = try FirmwareCatalog.loadExternal(data: FirmwareCatalog.load(old), name: "0262.bin", isTFT: true)
             XCTAssertTrue(renamed.isMMAX2Reference)
+            XCTAssertFalse(renamed.isMMAX2TftCardToggle262)
             XCTAssertFalse(renamed.isMMAX2TftStock)
             XCTAssertEqual(renamed.knownLabel, old.label)
             let other = FirmwareResume(kind: .tftStock, profile: .mmax2, transport: .wifi, sha256: old.sha256)
             XCTAssertFalse(other.matches(customDIS: nil, customTFT: nil))
+        }
+    }
+
+    func testMMAX2CardToggle262RecognizedByContentsAndResumesOnlyItsOwnBIN() throws {
+        let kind = WriteKind.mmax2TftCardToggle262
+        let asset = try XCTUnwrap(kind.bundledAsset(for: .mmax2))
+        XCTAssertEqual(asset.fileName, "MMAX2_110P_TFT_v2.6.2_card_toggle.bin")
+        XCTAssertEqual(asset.label, "MMAX2 110P · TFT v2.6.2 · 投屏小窗开关（默认开启）")
+        XCTAssertEqual(asset.size, 3_968_336)
+        XCTAssertEqual(asset.sha256, "7a0f2a6cf3da34f9747c24ed740c34a97bac3d64495b4a5f94b9548acf3ab3ea")
+        XCTAssertTrue(kind.isTFT)
+        for profile in FirmwareProfile.allCases where profile != .mmax2 {
+            XCTAssertNil(kind.bundledAsset(for: profile), profile.rawValue)
+        }
+
+        let raw = try FirmwareCatalog.load(asset)
+        let file = try FirmwareCatalog.loadExternal(data: raw, name: "0262.bin", isTFT: true)
+        XCTAssertTrue(file.isMMAX2TftCardToggle262)
+        XCTAssertFalse(file.isMMAX2TftStock)
+        XCTAssertFalse(file.isMMAX2Reference)
+        XCTAssertTrue(file.containerChecked)
+        XCTAssertEqual(file.knownLabel, asset.label)
+        XCTAssertEqual(try WriteKind.customTFT.loadData(profile: .mmax2, customDIS: nil, customTFT: file), raw)
+        XCTAssertThrowsError(try FirmwareCatalog.loadExternal(data: raw, name: "0262.bin", isTFT: false))
+
+        let record = FirmwareResume(kind: kind, profile: .mmax2, transport: .wifi, sha256: asset.sha256)
+        let restored = try JSONDecoder().decode(FirmwareResume.self, from: JSONEncoder().encode(record))
+        XCTAssertTrue(restored.matches(customDIS: nil, customTFT: nil))
+        let custom = FirmwareResume(kind: .customTFT, profile: .mmax2, transport: .wifi, sha256: asset.sha256)
+        XCTAssertTrue(custom.matches(customDIS: nil, customTFT: file))
+        for other in [FirmwareCatalog.mmax2TftStock, FirmwareCatalog.mmax2TftCardToggle] {
+            let wrong = FirmwareResume(kind: kind, profile: .mmax2, transport: .wifi, sha256: other.sha256)
+            XCTAssertFalse(wrong.matches(customDIS: nil, customTFT: nil))
+            let renamed = try FirmwareCatalog.loadExternal(data: FirmwareCatalog.load(other), name: file.name, isTFT: true)
+            XCTAssertFalse(custom.matches(customDIS: nil, customTFT: renamed))
         }
     }
 

@@ -9,6 +9,11 @@ struct DiagnosticConsoleSection: View {
     var body: some View {
         Group {
             DisclosureGroup("调试台") {
+                if model.batteryProtection == .disabled {
+                    Text(model.batteryProtection.warning)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
                 Group {
                     if #available(iOS 16.0, *) {
                         TextField("完整十六进制帧", text: $hex, axis: .vertical)

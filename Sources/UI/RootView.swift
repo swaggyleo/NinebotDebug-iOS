@@ -17,11 +17,21 @@ enum FirmwareImportTarget: String, Identifiable {
 struct RootView: View {
     @ObservedObject var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("dismissedReleaseUpdate") private var dismissedRelease = ""
-
     @State private var selectedTab: MainTab = .flash
+    #if NTM_LOCAL
+    static let appTitle = "No.9 本地 · NTM"
+    #elseif THEME_STORE
+    static let appTitle = "No.9 调试 · 商店"
+    #else
+    static let appTitle = "No.9调试"
+    #endif
+
+    #if !NTM_LOCAL
+    @AppStorage("dismissedReleaseUpdate") private var dismissedRelease = ""
     @State private var availableUpdate: ReleaseUpdate?
     @State private var nextUpdateCheck: Date = .distantPast
+    #endif
+
     @State private var firmwareImportTarget: FirmwareImportTarget?
     @State private var readingFirmware: FirmwareImportTarget?
     @State private var firmwareImportError: (target: FirmwareImportTarget, message: String)?
@@ -36,13 +46,19 @@ struct RootView: View {
         build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
     )
 
-    private var activeUpdateBanner: (update: ReleaseUpdate, version: AppVersion, url: URL)? {
-        guard !model.busy,
+    private var activeUpdateBanner: ReleaseUpdateBanner? {
+        #if NTM_LOCAL
+        return nil
+        #else
+        guard model.isOperationIdle,
               let update = availableUpdate,
               update.tagName != dismissedRelease,
               let version = AppVersion(tag: update.tagName),
               let url = update.releaseURL else { return nil }
-        return (update, version, url)
+        return ReleaseUpdateBanner(version: version, installedVersion: installedVersion, url: url) {
+            dismissedRelease = update.tagName
+        }
+        #endif
     }
 
     var body: some View {
@@ -51,6 +67,7 @@ struct RootView: View {
                 model: model,
                 readingFirmware: readingFirmware,
                 firmwareImportError: firmwareImportError,
+                activeUpdate: activeUpdateBanner,
                 onPickFirmware: { target in
                     firmwareImportError = nil
                     firmwareImportTarget = target
@@ -78,8 +95,7 @@ struct RootView: View {
             SettingsTabView(
                 model: model,
                 installedVersion: installedVersion,
-                activeUpdate: activeUpdateBanner,
-                onDismissUpdate: { tag in dismissedRelease = tag }
+                activeUpdate: activeUpdateBanner
             )
             .tabItem {
                 Label("设置", systemImage: "gearshape.fill")
@@ -106,15 +122,19 @@ struct RootView: View {
                 dismissButton: .default(Text("好"))
             )
         }
-        .alert(item: $model.confirm) { state in
-            Alert(
-                title: Text(state.title),
-                message: Text(state.message),
-                primaryButton: state.destructive
-                    ? .destructive(Text(state.confirmLabel)) { state.onConfirm() }
-                    : .default(Text(state.confirmLabel)) { state.onConfirm() },
-                secondaryButton: .cancel(Text("取消"), action: state.onCancel)
-            )
+        // Keep the legacy alert presenters on separate view branches on iOS 15.
+        .background {
+            Color.clear
+                .alert(item: $model.confirm) { state in
+                    Alert(
+                        title: Text(state.title),
+                        message: Text(state.message),
+                        primaryButton: state.destructive
+                            ? .destructive(Text(state.confirmLabel)) { state.onConfirm() }
+                            : .default(Text(state.confirmLabel)) { state.onConfirm() },
+                        secondaryButton: .cancel(Text("取消"), action: state.onCancel)
+                    )
+                }
         }
         .sheet(isPresented: $model.showScanSheet) {
             ScanSheet(model: model)
@@ -142,11 +162,16 @@ struct RootView: View {
             )
         }
         .onAppear { model.verifyProfile() }
+        .task { await model.refreshFirmwareIndex(automatic: true) }
         .onChange(of: model.profile) { _ in
             collapseControls()
             model.verifyProfile()
         }
         .onChange(of: model.vehicleSession) { _ in collapseControls() }
+        .onChange(of: selectedTab) { tab in
+            // TabView retains inactive tabs, so collapsing disclosure groups alone won't stop reads.
+            if tab != .tuning { model.stopPowerPolling() }
+        }
         .onChange(of: model.writingFirmware) { writing in
             if writing { selectedTab = .flash }
         }
@@ -156,12 +181,14 @@ struct RootView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 ScreenAwake.reapplyIfNeeded()
+                Task { await model.refreshFirmwareIndex(automatic: true) }
             } else if phase == .background {
                 model.cancelHotspotPreparation()
                 model.stopPowerPolling()
                 model.saveLogsBeforeSuspension()
             }
         }
+        #if !NTM_LOCAL
         .task(id: scenePhase) {
             guard scenePhase == .active, let installedVersion, Date() >= nextUpdateCheck else { return }
             do {
@@ -175,6 +202,7 @@ struct RootView: View {
                 }
             }
         }
+        #endif
     }
 
     @ViewBuilder
@@ -187,7 +215,7 @@ struct RootView: View {
                         Text(model.stage.isEmpty ? "正在连接仪表 Wi-Fi…" : model.stage)
                             .font(.footnote.weight(.semibold))
                             .lineLimit(1)
-                        Text("页面可自由滑动查看日志，不会卡死")
+                        Text("请保持应用在前台，可在「设置」中查看日志。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -208,13 +236,15 @@ struct RootView: View {
                     ProgressView().scaleEffect(0.8)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(t.isVerifyingOnDash
-                             ? "传输已完成 · 车机校验 MD5/CRC 中，请勿断电"
-                             : "固件写入中 · \(t.transportLabel.isEmpty ? "请保持前台" : t.transportLabel)")
+                             ? "仪表校验中，请勿断电"
+                             : "\(t.transportLabel.isEmpty ? "固件" : t.transportLabel) 写入中，请保持前台")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(t.isVerifyingOnDash ? .orange : .primary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                         if t.hasData {
-                            Text("\(t.formattedSentAndTotal) · \(t.packetIndex)/\(t.packetCount)包 · \(t.formattedSpeed) · 剩\(t.etaText)")
+                            Text(t.isVerifyingOnDash
+                                 ? t.formattedSentAndTotal
+                                 : "\(t.packetIndex)/\(t.packetCount) 包 · \(t.formattedSpeed) · 剩余 \(t.etaText)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -230,7 +260,7 @@ struct RootView: View {
                         .font(.subheadline.bold().monospacedDigit())
                         .foregroundStyle(t.isVerifyingOnDash ? Color.orange : Color.accentColor)
                     if model.canStopTFT {
-                        Button("停止", role: .destructive) { model.confirmStopTFT() }
+                        Button("停止写入", role: .destructive) { model.confirmStopTFT() }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .fixedSize()
@@ -286,7 +316,7 @@ struct RootView: View {
     }
 }
 
-// MARK: - 通用视觉组件（克制苹果工具风）
+// MARK: - 通用视觉组件
 
 struct IconTile: View {
     let symbol: String
@@ -361,112 +391,16 @@ struct FirmwareCheckBadge: View {
     }
 }
 
-/// 车辆身份与车型匹配安全核对卡（用于「车辆调校」顶层防误刷/误操作）
-struct VehicleSafetyBannerCard: View {
-    @ObservedObject var model: AppModel
-    let onGoToConnect: () -> Void
-
-    private var hasProfileMismatch: Bool {
-        model.firmwareProfileWarning != nil
-    }
-
-    private var badgeText: String {
-        if !model.connected { return "未连接" }
-        if !model.authenticated { return "待认证" }
-        if hasProfileMismatch { return "车型冲突" }
-        return "已认证"
-    }
-
-    private var badgeColor: Color {
-        if !model.connected { return .secondary }
-        if !model.authenticated || hasProfileMismatch { return .orange }
-        return .green
-    }
-
-    private var shieldSymbol: String {
-        if !model.connected { return "bolt.horizontal.circle" }
-        if !model.authenticated { return "lock.shield" }
-        if hasProfileMismatch { return "exclamationmark.shield.fill" }
-        return "checkmark.shield.fill"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(badgeColor.opacity(0.13))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: shieldSymbol)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(badgeColor)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.connected ? model.deviceTitle : "未连接车辆")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    if let serial = model.identity?.serial {
-                        Text(VehicleModelCatalog.visibleDeviceName(serial))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(model.connected ? "请先在「刷机」页完成认证" : "连接并认证后解锁安全调校")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                Spacer(minLength: 4)
-                StatusPill(text: badgeText, color: badgeColor)
-            }
-
-            Divider()
-
-            HStack(spacing: 8) {
-                Text("目标车型")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(model.profile.rawValue)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.secondary.opacity(0.12))
-                    )
-                Spacer(minLength: 4)
-                if !model.authenticated {
-                    Button("去认证") { onGoToConnect() }
-                        .font(.caption.weight(.semibold))
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                } else if !hasProfileMismatch {
-                    Label("车型核对通过", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
-                }
-            }
-
-            if let warning = model.firmwareProfileWarning {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .padding(.top, 1)
-                    Text(warning)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(9)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.orange.opacity(0.12))
-                )
-            }
+extension AppModel {
+    var selectedProfileNotice: String? {
+        guard connected else { return nil }
+        guard let serial = identity?.serial else {
+            return authenticated ? "尚未读取车辆身份，请核对车型。" : nil
         }
-        .padding(.vertical, 4)
+        if let warning = firmwareProfileWarning { return warning }
+        if profile == .mmax2, !VehicleModelCatalog.normalize(serial).hasPrefix("1RDA") {
+            return "当前序列号不适用 MMAX2 110P 的 TFT 固件，这些固件仅限 1RDA。"
+        }
+        return nil
     }
 }

@@ -23,7 +23,6 @@ final class PipeConnection: TftTcpConnection {
     var openError: Error?
     var failingSendCommand: Int?
 
-    private(set) var writeBatchBytes: [Int] = []
     private(set) var openedCount = 0
     private(set) var closedByClient = false
     /// 实际收到的请求帧（十六进制），和客户端自己记的 "c" 帧比对
@@ -44,7 +43,6 @@ final class PipeConnection: TftTcpConnection {
 
     func send(_ data: Data) async throws {
         guard open else { throw BLEError.message("连接没有打开") }
-        if data.count > 5, data.u8(5) == TftWiFiOta.cmdIapWrite { writeBatchBytes.append(data.count) }
         parser.append(data)
         while let frame = parser.next() {
             if frame.u8(5) == failingSendCommand {

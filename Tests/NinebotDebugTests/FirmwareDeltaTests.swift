@@ -2,13 +2,30 @@ import XCTest
 @testable import NinebotDebug
 
 final class FirmwareDeltaTests: XCTestCase {
+    func testAppContainsFirmwareMetadataWithoutImageFiles() throws {
+        let root = try XCTUnwrap(Bundle.main.resourceURL)
+        let contents = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        XCTAssertFalse(contents.contains { ["fw", "bin"].contains($0.pathExtension.lowercased()) })
+        XCTAssertFalse(contents.contains { ["Firmware", "Market8"].contains($0.lastPathComponent) })
+        for name in ["catalog.json", "deltas.json"] {
+            let bytes = try Data(contentsOf: root.appendingPathComponent(name))
+            XCTAssertNoThrow(try JSONSerialization.jsonObject(with: bytes))
+        }
+        #if THEME_STORE && !NTM_LOCAL
+        XCTAssertTrue(contents.contains { $0.lastPathComponent == "NOTICE-MiOSFlasher-MIT.txt" })
+        #else
+        XCTAssertFalse(contents.contains { $0.lastPathComponent == "NOTICE-MiOSFlasher-MIT.txt" })
+        #endif
+    }
+
     func testAllDISImagesMatchOriginalBINAfterLoading() throws {
         var files = Set<String>()
         var derived = Set<String>()
+        let fixtures = Bundle(for: FirmwareDeltaTests.self)
         for profile in FirmwareProfile.allCases {
             for asset in FirmwareCatalog.assets(for: profile) {
                 guard case .plainDIS = asset.storage, files.insert(asset.fileName).inserted else { continue }
-                if Bundle.main.url(forResource: asset.bundledFileName, withExtension: nil, subdirectory: "Firmware") == nil {
+                if fixtures.url(forResource: asset.bundledFileName, withExtension: nil, subdirectory: "Firmware") == nil {
                     derived.insert(asset.fileName)
                 }
                 let data = try FirmwareCatalog.load(asset)

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 支持上游 deltas.json 的 DIS 增量格式。只从随包完整文件还原一层，
+/// 支持上游 deltas.json 的 DIS 增量格式。只从通过校验的底包还原一层，
 /// 始终由 FirmwareCatalog.verifiedBIN 核对原文及最终 BIN 的大小与 SHA-256。
 enum FirmwareDeltas {
     private struct Entry: Decodable {
@@ -9,11 +9,13 @@ enum FirmwareDeltas {
     }
 
     private static let table: [String: Entry] = {
-        guard let url = Bundle.main.url(forResource: "deltas", withExtension: "json", subdirectory: "Firmware"),
+        guard let url = Bundle.main.url(forResource: "deltas", withExtension: "json", subdirectory: nil),
               let data = try? Data(contentsOf: url),
               let entries = try? JSONDecoder().decode([String: Entry].self, from: data) else { return [:] }
         return entries
     }()
+
+    static func base(for fileName: String) -> String? { table[fileName]?.base }
 
     static func rebuild(_ fileName: String, expectedSize: Int, readBase: (String) -> Data?) -> Data? {
         guard let entry = table[fileName], entry.base.hasSuffix(".fw"),

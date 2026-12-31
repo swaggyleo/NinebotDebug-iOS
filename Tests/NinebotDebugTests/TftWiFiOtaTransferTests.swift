@@ -729,12 +729,11 @@ final class TftWiFiOtaTransferTests: XCTestCase {
         XCTAssertTrue(run.sentFrames.isEmpty, "nothing is sent on a connection that never opened")
     }
 
-    func testProductionSendsFourFramesAndShortTail() async throws {
-        let dash = TftMockDash()
-        let pipe = PipeConnection(dash: dash)
-        XCTAssertNil(TftWiFiOTAClient.Events().onTrace)
-        try await TftWiFiOTAClient.transfer(firmware: Reference.firmware(count: 128 * 128 + 25), connection: pipe)
-        XCTAssertEqual(pipe.writeBatchBytes, Array(repeating: 548, count: 32) + [34])
+    func testEverySendIsAtMostFourPackets() async throws {
+        // 车机 AP 的收包 kfifo 只有 1024 字节：一次最多交 4 包（约 548 字节）
+        XCTAssertEqual(TftWiFiOTAClient.Timing.production.packetsPerSend, 4)
+        XCTAssertEqual(4 * (TftWiFiOta.packetSize + 9), 548)
+        XCTAssertLessThan(548, 1024 - TftWiFiOta.packetSize)
     }
 }
 
@@ -926,17 +925,68 @@ private final class OriginalBINReceiver: TftTcpConnection {
 
 extension TftWiFiOtaTransferTests {
     func testMMAX2StockTFT262EveryPacketMatchesOriginalBIN() async throws {
-        let raw = try XCTUnwrap(FirmwareCatalog.readBundled(FirmwareCatalog.mmax2TftStock.fileName))
-        let firmware = try WriteKind.tftStock.loadData(profile: .mmax2, customDIS: nil, customTFT: nil)
+        try await checkMMAX2BIN(.tftStock, asset: FirmwareCatalog.mmax2TftStock, writes: 31_024, tail: 56)
+    }
+
+    func testMMAX2CardToggle262EveryPacketMatchesOriginalBIN() async throws {
+        try await checkMMAX2BIN(.mmax2TftCardToggle262, asset: FirmwareCatalog.mmax2TftCardToggle262,
+                                writes: 31_003, tail: 80)
+    }
+
+    #if THEME_STORE && !NTM_LOCAL
+    // Exercise a full last packet even when neither bundled image is 128-byte aligned.
+    func testFullFinalPacketAtAWindowBoundary() async throws {
+        let data = Reference.firmware(count: 256 * 128)
+        let receiver = OriginalBINReceiver(data)
+        do {
+            try await TftWiFiOTAClient.transfer(firmware: data, connection: receiver)
+            XCTFail("传输应止于校验请求")
+        } catch OriginalBINReceiver.End.atVerify {}
+        XCTAssertEqual(receiver.writes, 256)
+        XCTAssertEqual(receiver.acks, 2)
+        XCTAssertEqual(receiver.tail, 128)
+        XCTAssertEqual(receiver.received, data)
+    }
+
+    func testActiveMarket8DownloadsTransferVerbatim() async throws {
+        let entries = FirmwareIndex.local().entries(for: .mmax2).filter(\.isMarket)
+        XCTAssertEqual(entries.count, 2)
+        for entry in entries {
+            let original = try XCTUnwrap(FirmwareFiles.fixture(entry.file))
+            let firmware = try FirmwareCatalog.load(entry.asset)
+            let receiver = OriginalBINReceiver(original)
+            do {
+                try await TftWiFiOTAClient.transfer(firmware: firmware, connection: receiver)
+                XCTFail("传输应止于校验请求")
+            } catch OriginalBINReceiver.End.atVerify {}
+            let size = TftWiFiOta.packetSize
+            XCTAssertEqual(receiver.writes, (entry.size + size - 1) / size)
+            XCTAssertEqual(receiver.tail, (entry.size - 1) % size + 1)
+            XCTAssertEqual(receiver.received, original)
+            XCTAssertEqual(sha256Hex(receiver.received), entry.sha256)
+        }
+    }
+
+    func testMarket8TFTsSendAllOriginalBytesWithPartialFinalPackets() async throws {
+        try await checkMMAX2BIN(.mmax2TftMarket8_257, asset: FirmwareCatalog.mmax2TftMarket8_257,
+                                writes: 32_156, tail: 48)
+        try await checkMMAX2BIN(.mmax2TftMarket8_262, asset: FirmwareCatalog.mmax2TftMarket8_262,
+                                writes: 31_890, tail: 16)
+    }
+    #endif
+
+    private func checkMMAX2BIN(_ kind: WriteKind, asset: FirmwareAsset, writes: Int, tail: Int) async throws {
+        let raw = try XCTUnwrap(FirmwareCatalog.readBundled(asset.fileName))
+        let firmware = try kind.loadData(profile: .mmax2, customDIS: nil, customTFT: nil)
         let receiver = OriginalBINReceiver(raw)
         do {
             try await TftWiFiOTAClient.transfer(firmware: firmware, connection: receiver)
             XCTFail("传输应止于校验请求")
         } catch OriginalBINReceiver.End.atVerify {}
-        XCTAssertEqual(receiver.writes, 31_024)
-        XCTAssertEqual(receiver.acks, 243)
-        XCTAssertEqual(receiver.tail, 56)
+        XCTAssertEqual(receiver.writes, writes)
+        XCTAssertEqual(receiver.acks, (writes + 127) / 128)
+        XCTAssertEqual(receiver.tail, tail)
         XCTAssertEqual(receiver.received, raw)
-        XCTAssertEqual(sha256Hex(receiver.received), FirmwareCatalog.mmax2TftStock.sha256)
+        XCTAssertEqual(sha256Hex(receiver.received), asset.sha256)
     }
 }

@@ -63,7 +63,7 @@ enum F2ZLightingGenerator {
 
     private static func readBase() throws -> Data {
         guard let data = FirmwareCatalog.readBundled(baseName) else {
-            throw BLEError.message("未找到 F2z 110 Max 灯效底包。")
+            throw BLEError.message("请先选择 F2z 110 Max 方案，到「调校」的「制作 DIS 2401 灯效包」下载底包，再生成或导入灯效包。")
         }
         return data
     }

@@ -12,11 +12,13 @@ final class ProtocolCompatibilityTests: XCTestCase {
         XCTAssertThrowsError(try tea.decrypt(Data([1, 2, 3])))
     }
 
-    func testBundledProtocolSelfTest() {
-        // Exercise the same stock DIS, initial frame and session checks as the app.
+    func testProtocolSelfTestWithoutFirmware() {
         XCTAssertTrue(ProtocolSelfTest.run().passed)
+    }
+
+    func testStockDISReferenceDigest() throws {
         XCTAssertEqual(FirmwareCatalog.disStock.size, 385_024)
-        XCTAssertEqual(FirmwareCatalog.disStock.sha256,
+        XCTAssertEqual(sha256Hex(try FirmwareCatalog.load(FirmwareCatalog.disStock)),
                        "7b1fe3e991e46bd17ae0f5bfd817efcaa00b94a4c895b58752c1e3742321e6f5")
     }
 

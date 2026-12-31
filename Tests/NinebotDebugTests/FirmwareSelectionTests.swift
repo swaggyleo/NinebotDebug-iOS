@@ -5,61 +5,93 @@ import UIKit
 
 final class FirmwareSelectionTests: XCTestCase {
     @MainActor
-    func testLatencyManualRetryWaitsForDismissalAndStopsOnFailure() async throws {
-        let link = UpgradeHotspotStub()
-        link.joinError = .configurationFailed(8)
-        let model = vehicle("1RDA", network: link.network)
-        model.checkTftWiFiConnection()
-        try await waitUntilIdle(model)
-        let sheet = try XCTUnwrap(model.tftHotspotRecovery)
-        link.joinError = .differentNetwork
-        sheet.onContinue(.userConfirmedSSID)
-        XCTAssertNil(model.tftHotspotRecovery)
-        XCTAssertFalse(model.extraBusy)
-        model.tftHotspotSheetDismissed()
-        try await waitUntilIdle(model)
-        model.tftHotspotSheetDismissed()
-        XCTAssertEqual(link.events, ["read", "join", "manual"])
-        XCTAssertNil(model.tftHotspotRecovery)
-        XCTAssertEqual(model.tftWiFiLinkState, .failed(TftWiFiNetwork.JoinError.differentNetwork.localizedDescription))
-        XCTAssertNotNil(model.alert)
-        XCTAssertFalse(model.writingFirmware)
+    private func disableProtection(_ model: AppModel) throws {
+        model.requestBatteryProtection(false)
+        let prompt = try XCTUnwrap(model.confirm)
+        XCTAssertTrue(prompt.destructive)
+        XCTAssertEqual(model.batteryProtection, .enabled)
+        model.confirm = nil
+        prompt.onConfirm()
+        XCTAssertEqual(model.batteryProtection, .disabled)
     }
 
     @MainActor
-    func testTCPFailureDoesNotOfferHotspotAgain() async throws {
-        let link = UpgradeHotspotStub()
-        var network = link.network
-        network.withHotspot = { _, _, log, _ in
-            log("late status")
-            throw TftWiFiOTAClient.ConnectionError.unavailable("TCP failed")
-        }
-        let model = vehicle("1RDA", network: network)
-        model.checkTftWiFiConnection()
-        try await waitUntilIdle(model)
-        await Task.yield()
-        XCTAssertNil(model.tftHotspotRecovery)
-        XCTAssertEqual(model.tftWiFiLinkState, .failed("TCP failed"))
-        XCTAssertEqual(model.alert?.message, "TCP failed")
-    }
-
-    @MainActor
-    func testManualWriteRetryCannotLoopAfterJoinFailure() async throws {
-        let link = UpgradeHotspotStub()
-        link.joinError = .configurationFailed(8)
-        let model = vehicle("1RDA", network: link.network)
-        model.requestWrite(.tftStock)
-        try await waitUntilIdle(model)
-        let sheet = try XCTUnwrap(model.tftHotspotRecovery)
-        link.joinError = .ssidUnavailable
-        sheet.onContinue(.userConfirmedSSID)
-        model.tftHotspotSheetDismissed()
-        try await waitUntilIdle(model)
-        XCTAssertNil(model.tftHotspotRecovery)
-        XCTAssertNotNil(model.alert)
+    func testDisablingBatteryProtectionRequiresConfirmationPerConnection() async throws {
+        let model = vehicle("1RDA", authenticated: false)
+        XCTAssertEqual(model.batteryProtection, .enabled)
+        model.requestBatteryProtection(false)
         XCTAssertNil(model.confirm)
-        XCTAssertFalse(model.writingFirmware)
-        XCTAssertEqual(link.events, ["read", "join", "manual"])
+        model.authenticated = true
+        let first = try XCTUnwrap(model.vehicleSession)
+        model.requestBatteryProtection(false)
+        let cancel = try XCTUnwrap(model.confirm)
+        model.confirm = nil
+        cancel.onCancel?()
+        cancel.onConfirm()
+        XCTAssertEqual(model.batteryProtection, .enabled)
+        try disableProtection(model)
+        model.busy = true
+        model.requestBatteryProtection(true)
+        XCTAssertEqual(model.batteryProtection, .disabled)
+        model.busy = false
+        model.requestBatteryProtection(true)
+        XCTAssertEqual(model.batteryProtection, .enabled)
+        try disableProtection(model)
+        let next = UUID()
+        model.client.onIdentity?(first.deviceID, try XCTUnwrap(model.identity), next)
+        model.client.onAuthenticated?(next)
+        XCTAssertNotNil(model.vehicleSession)
+        XCTAssertEqual(model.batteryProtection, .enabled)
+        model.requestBatteryProtection(false)
+        let stale = try XCTUnwrap(model.confirm)
+        model.client.onDisconnected?(first.deviceID, "test")
+        stale.onConfirm()
+        XCTAssertNil(model.vehicleSession)
+        XCTAssertEqual(model.batteryProtection, .enabled)
+    }
+
+    @MainActor
+    func testBatteryOverrideDoesNotBypassMissingVehicleBatteryOnWiFi() async throws {
+        let link = UpgradeHotspotStub()
+        let model = vehicle("1RDA", network: link.network)
+        try disableProtection(model)
+        model.requestWrite(.tftStock, transport: .wifi)
+        let prompt = try await waitForHotspotPrompt(model)
+        XCTAssertTrue(prompt.message.contains("低电量保护已关闭"))
+        prompt.onConfirm()
+        try await waitUntilIdle(model)
+        XCTAssertEqual(link.events, ["read","join","verify","leave"])
+        XCTAssertEqual(model.stage, "已阻止写入")
+        XCTAssertFalse(model.logLines.contains { $0.contains("开始写入") })
+    }
+
+    @MainActor
+    func testChangesInProtectionInvalidateWriteConfirmations() async throws {
+        let model = vehicle("1RDA")
+        try disableProtection(model)
+        let session = try XCTUnwrap(model.vehicleSession)
+        model.batteryProfile.record(try XCTUnwrap(BfgProfile(raw: 0xA0)), readings: BfgReadings(), for: session)
+        model.batteryProfile.select(capacityMAh: 20_000)
+        let profile = try XCTUnwrap(BatteryProfileConfirmation(model.batteryProfile, session: session, restore: false,
+                                                              protection: model.batteryProtection))
+        model.requestDiagnostic(try DiagnosticFrame(hex: "5AA5013E01021201"))
+        let diagnostic = try XCTUnwrap(model.confirm)
+        XCTAssertTrue(diagnostic.message.contains("低电量保护已关闭"))
+        model.confirm = nil
+        model.requestWrite(.disStock)
+        let dis = try XCTUnwrap(model.confirm)
+        XCTAssertTrue(dis.message.contains("低电量保护已关闭"))
+        model.confirm = nil
+        model.requestBatteryProtection(true)
+        diagnostic.onConfirm()
+        XCTAssertFalse(model.busy)
+        model.confirmBatteryProfileWrite(profile)
+        XCTAssertFalse(model.busy)
+        XCTAssertNotNil(model.alert)
+        dis.onConfirm()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertNil(model.confirm)
+        XCTAssertFalse(model.busy)
     }
 
     @MainActor
@@ -269,6 +301,110 @@ final class FirmwareSelectionTests: XCTestCase {
     }
 
     @MainActor
+    func testMMAX2CardToggle262ChecksBothImportPathsAndWarnsBeforeWriting() async throws {
+        let asset = FirmwareCatalog.mmax2TftCardToggle262
+        let file = try FirmwareCatalog.loadExternal(data: FirmwareCatalog.load(asset), name: "renamed.bin", isTFT: true)
+        for blocked in [vehicle("1RDA", authenticated: false), vehicle("1RDF"), vehicle("2PDA"),
+                        vehicle("0WDA"), vehicle("ZZZZ")] {
+            blocked.selectFirmwareProfile(.mmax2)
+            blocked.customTFT = file
+            XCTAssertNotNil(blocked.writeRestriction(.mmax2TftCardToggle262))
+            XCTAssertNotNil(blocked.writeRestriction(.customTFT))
+        }
+        let eligible = vehicle("1RDA")
+        for state in ["校验中…", "SHA-256 校验失败"] {
+            eligible.checks[asset.fileName] = state
+            XCTAssertNotNil(eligible.writeRestriction(.mmax2TftCardToggle262))
+            XCTAssertNil(eligible.writeRestriction(.tftStock))
+        }
+        eligible.checks[asset.fileName] = "OK"
+        XCTAssertNil(eligible.writeRestriction(.mmax2TftCardToggle262))
+
+        for kind: WriteKind in [.mmax2TftCardToggle262, .customTFT] {
+            let model = vehicle("1RDA")
+            model.customTFT = file
+            model.customDIS = file
+            XCTAssertNotNil(model.writeRestriction(.customDIS))
+            XCTAssertNil(model.writeRestriction(kind))
+            model.requestWrite(kind, transport: .wifi)
+            let prompt = try await waitForHotspotPrompt(model)
+            for warning in ["QEMU", "实车刷写待验证", "1RDA", "投屏小窗开关", "v2.6.2", "Wi-Fi"] {
+                XCTAssertTrue(prompt.message.contains(warning), prompt.message)
+            }
+            XCTAssertFalse(prompt.message.contains("M3 95C"))
+            XCTAssertFalse(model.writingFirmware)
+            model.profile = .mz3_30
+            XCTAssertNotNil(model.writeRestriction(kind))
+            prompt.onConfirm()
+            try await waitUntilIdle(model)
+            XCTAssertTrue(model.stage.contains("未发送固件"))
+        }
+    }
+
+    @MainActor
+    func testMarket8ImportedHashRequiresAuthenticated1RDAAndMatchingProfile() async {
+        let indexed = FirmwareIndex.local().entries.filter(\.isMarket).map(\.asset)
+        XCTAssertEqual(indexed.count, 2)
+        for asset in FirmwareCatalog.market8Assets + indexed {
+            let file = CustomFirmware(name: "renamed.bin", data: Data(), sha256: asset.sha256,
+                                      knownLabel: asset.label, containerChecked: true)
+            for blocked in [vehicle("1RDA", authenticated: false), vehicle("1RDF"), vehicle("0WDA"), vehicle("ZZZZ")] {
+                blocked.selectFirmwareProfile(.mmax2)
+                blocked.customTFT = file
+                XCTAssertNotNil(blocked.writeRestriction(.customTFT))
+            }
+            let model = vehicle("1RDA")
+            model.customTFT = file
+            model.customDIS = file
+            XCTAssertNotNil(model.writeRestriction(.customDIS))
+            XCTAssertNil(model.writeRestriction(.customTFT))
+            model.profile = .mz3_30
+            XCTAssertNotNil(model.writeRestriction(.customTFT))
+        }
+    }
+
+    #if THEME_STORE && !NTM_LOCAL
+    @MainActor
+    func testMarket8ShopChecksBundledAndRenamedBeforeUpgrade() async throws {
+        for kind: WriteKind in [.mmax2TftMarket8_257, .mmax2TftMarket8_262] {
+            let entry = try XCTUnwrap(FirmwareIndex.local().entries(for: .mmax2).first { $0.writeKind == kind })
+            let file = try FirmwareCatalog.loadExternal(data: FirmwareCatalog.load(entry.asset), name: "renamed.bin", isTFT: true)
+            XCTAssertEqual(file.market8Asset?.sha256, entry.sha256)
+            for blocked in [vehicle("1RDA", authenticated: false), vehicle("1RDF"), vehicle("ZZZZ")] {
+                blocked.selectFirmwareProfile(.mmax2)
+                XCTAssertNotNil(blocked.writeRestriction(kind))
+            }
+            let eligible = vehicle("1RDA")
+            for state in ["校验中…", "SHA-256 校验失败"] {
+                eligible.checks[entry.sha256] = state
+                XCTAssertNotNil(eligible.writeRestriction(kind, entry: entry))
+                XCTAssertNil(eligible.writeRestriction(.tftStock))
+            }
+            for action in [kind, .customTFT] {
+                let model = vehicle("1RDA")
+                model.customTFT = file
+                model.checks[entry.sha256] = "OK"
+                let selected = action == kind ? entry : nil
+                XCTAssertNil(model.writeRestriction(action, entry: selected))
+                model.requestWrite(action, transport: .wifi, entry: selected)
+                let prompt = try await waitForHotspotPrompt(model)
+                let reference = kind == .mmax2TftMarket8_257
+                for warning in ["八槽", "QEMU", "1RDA", "Wi-Fi", reference ? "2.5.17" : "2.6.2"] {
+                    XCTAssertTrue(prompt.message.contains(warning), prompt.message)
+                }
+                XCTAssertEqual(prompt.message.contains("M3 95C"), reference)
+                XCTAssertFalse(model.writingFirmware)
+                model.profile = .mz3_30
+                XCTAssertNotNil(model.writeRestriction(action))
+                prompt.onConfirm()
+                try await waitUntilIdle(model)
+                XCTAssertTrue(model.stage.contains("未发送固件"))
+            }
+        }
+    }
+    #endif
+
+    @MainActor
     func testMzMixThemesRequireAuthenticated0WDAForBundledAndRenamedFiles() async throws {
         let eligible = vehicle("0WDA")
         let other = vehicle("1RDA")
@@ -356,6 +492,27 @@ final class FirmwareSelectionTests: XCTestCase {
         if authenticated { model.client.onAuthenticated?(generation) }
         model.selfTestOK = true
         return model
+    }
+
+    @MainActor
+    func testIndexedConfirmationKeepsExactModelAndOperation() async throws {
+        let owner = vehicle("1RDA")
+        let card = try XCTUnwrap(owner.firmwareEntries.first { $0.kind == "mmax2TftCardToggle" })
+        XCTAssertTrue(card.history)
+        XCTAssertNotNil(owner.writeRestriction(.tftStock, entry: card))
+        XCTAssertNotNil(owner.writeRestriction(.customTFT, entry: card))
+        XCTAssertNil(owner.writeRestriction(.mmax2TftCardToggle, entry: card))
+        let other = vehicle("1RDF")
+        other.selectFirmwareProfile(.mmax2)
+        XCTAssertNotNil(other.writeRestriction(.mmax2TftCardToggle, entry: card))
+        owner.requestWrite(.mmax2TftCardToggle, transport: .bluetooth, entry: card)
+        let prompt = try XCTUnwrap(owner.confirm)
+        XCTAssertTrue(prompt.message.contains(card.file))
+        owner.profile = .mz3_30
+        owner.confirm = nil
+        prompt.onConfirm()
+        XCTAssertNil(owner.confirm)
+        XCTAssertFalse(owner.writingFirmware)
     }
 
     @MainActor
@@ -767,5 +924,40 @@ final class FirmwareSelectionTests: XCTestCase {
         model.cancelHotspotPreparation()
         try await waitUntilIdle(model)
         XCTAssertFalse(app.isIdleTimerDisabled)
+    }
+}
+
+extension FirmwareSelectionTests {
+    @MainActor
+    func testReviewCancelClosesStatus() async throws {
+        let link = UpgradeHotspotStub()
+        let model = vehicle("1RDA", network: link.network)
+        model.requestWrite(.tftStock)
+        let prompt = try await waitForHotspotPrompt(model)
+        prompt.onCancel?()
+        try await waitUntilIdle(model)
+        XCTAssertEqual(link.events, ["read","join","leave"])
+        XCTAssertFalse(model.tftWiFiLinkState.isConnected, "User canceled, network left, status \(model.tftWiFiLinkState)")
+    }
+    @MainActor
+    func testReviewRejectJoinClearsChecking() async throws {
+        let link = UpgradeHotspotStub()
+        link.joinError = .userDenied
+        let model = vehicle("1RDA", network: link.network)
+        model.requestWrite(.tftStock)
+        try await waitUntilIdle(model)
+        if case .checking = model.tftWiFiLinkState { XCTFail("OS denied but UI is still checking") }
+    }
+    @MainActor
+    func testReviewSwitchedNetworkClearsGreenBadge() async throws {
+        let link = UpgradeHotspotStub()
+        link.verifyError = .differentNetwork
+        let model = vehicle("1RDA", network: link.network)
+        model.requestWrite(.tftStock)
+        let prompt = try await waitForHotspotPrompt(model)
+        prompt.onConfirm()
+        try await waitUntilIdle(model)
+        XCTAssertEqual(link.events, ["read","join","verify","leave"])
+        XCTAssertFalse(model.tftWiFiLinkState.isConnected, "Different network, still marked connected")
     }
 }
