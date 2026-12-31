@@ -1,7 +1,26 @@
 # NinebotDebug for iOS（九号调试 · iOS 原生移植）
 
-上游 Android 项目 [EVWD1337/NinebotDebug](https://github.com/EVWD1337/NinebotDebug) 的 iOS 重写版：
-SwiftUI 界面 + CoreBluetooth，协议层（Encryption2 / TEA / IAP）与 Java 版逐函数对应。
+## 🙏 特别鸣谢与声明
+
+本分支仅供个人学习、研究及个性化定制使用，不作为正式版本发布或推广。
+
+本项目能够实现，离不开两位原作者的无私分享与辛苦付出。
+
+- **[EVWD1337 · Android 原作者](https://github.com/EVWD1337/NinebotDebug)**<br>
+  感谢原作者在协议逆向、功能开发及开源分享方面的贡献。
+
+- **[huajiaoshu520 · iOS 移植作者](https://github.com/huajiaoshu520/NinebotDebug-iOS)**<br>
+  感谢作者在 iOS 平台移植、功能适配及持续维护方面的付出。
+
+本分支基于原作者的开源成果，仅进行个人喜好的图标、启动界面等定制。核心技术与功能均来自上游项目。
+
+**如需下载、使用或获取最新版本，请前往以上两位原作者的 GitHub 仓库。请勿直接使用本分支进行实车刷写。**
+
+如果这个项目对您有所帮助，也请将 Star 和支持留给两位原作者。
+
+尊重原创，感谢开源。❤️
+
+---
 
 > ⚠️ 这是会写车辆固件的工具。刷错板型、写错包或中途断电都可能让仪表无法启动。
 > 请只在自有车辆、可回滚的前提下使用，并遵守当地关于电动自行车限速的法规。
