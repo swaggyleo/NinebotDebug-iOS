@@ -468,15 +468,14 @@ final class NetworkTcpConnection: TftTcpConnection, @unchecked Sendable {
     }
 }
 
-/// 原生 POSIX BSD TCP 连接：对齐安卓 Socket 实现，显式 IP_BOUND_IF 绑定 Wi-Fi 网卡 (en0)，
-/// 绕开 Apple Network.framework 在无外网车机热点上的路径重评估、蜂窝回退与 ECONNABORTED (53) 断连。
+/// OTA 按顺序发送和接收。只有 ioQueue 能操作 fd，取消仅设置标志并排队释放。
 final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
     private let host: String
     private let port: Int
     private let connectTimeout: TimeInterval
     private let sendTimeout: TimeInterval
-    private let sendQueue = DispatchQueue(label: "com.reawork.ninebot.tftwifi.posix.send", qos: .userInitiated)
-    private let recvQueue = DispatchQueue(label: "com.reawork.ninebot.tftwifi.posix.recv", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.reawork.ninebot.tftwifi.posix.io", qos: .userInitiated)
+    private var interfaceName = "loopback"
     private let lock = NSLock()
     private var fd: Int32 = -1
     private var opened = false
@@ -501,7 +500,7 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
 
     private func openBlocking() async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            sendQueue.async { [self] in
+            ioQueue.async { [self] in
                 let result = self.performConnect()
                 switch result {
                 case .success:
@@ -538,36 +537,42 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
             return .failure(connectError(errno: errno))
         }
 
-        var one: Int32 = 1
-        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        _ = Darwin.setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
-        var sndBuf: Int32 = 65536
-        var rcvBuf: Int32 = 32768
-        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
-        _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
-
-        // 非环回局域网地址强制绑定 Wi-Fi 物理网卡 en0，避免无外网热点触发系统切蜂窝或 VPN 干扰
+        fd = sock
+        defer { if !opened { releaseSocket() } }
+        func option(_ level: Int32, _ key: Int32, _ value: Int32) -> Bool {
+            var v = value
+            return Darwin.setsockopt(sock, level, key, &v, socklen_t(MemoryLayout<Int32>.size)) == 0
+        }
+        guard option(SOL_SOCKET, SO_NOSIGPIPE, 1), option(IPPROTO_TCP, TCP_NODELAY, 1) else {
+            return .failure(BLEError.message("无法配置 TCP 安全选项（\(errno)）"))
+        }
+        // 缓冲区由系统管理。接口名不能假定为 en0，绑定失败时禁止回退其他路径。
         if !host.hasPrefix("127.") {
-            var ifIndex = if_nametoindex("en0")
-            if ifIndex != 0 {
-                _ = Darwin.setsockopt(sock, IPPROTO_IP, IP_BOUND_IF, &ifIndex, socklen_t(MemoryLayout<UInt32>.size))
+            let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
+            let ready = DispatchSemaphore(value: 0)
+            monitor.pathUpdateHandler = { _ in ready.signal() }
+            monitor.start(queue: .global(qos: .userInitiated))
+            defer { monitor.cancel() }
+            guard ready.wait(timeout: .now() + 2) == .success else {
+                return .failure(TftWiFiOTAClient.ConnectionError.unavailable("获取 Wi-Fi 接口超时"))
             }
+            let path = monitor.currentPath
+            let wifi = path.availableInterfaces.filter { $0.type == .wifi }
+            guard path.status == .satisfied, path.usesInterfaceType(.wifi),
+                  wifi.count == 1, let device = wifi.first,
+                  let index = Int32(exactly: device.index), index > 0 else {
+                return .failure(TftWiFiOTAClient.ConnectionError.unavailable("无法唯一确认 Wi-Fi 接口，请检查仪表热点"))
+            }
+            guard option(IPPROTO_IP, IP_BOUND_IF, index) else {
+                return .failure(BLEError.message("无法绑定 Wi-Fi 接口 \(device.name)（\(errno)），已停止"))
+            }
+            interfaceName = device.name
         }
-
         let flags = Darwin.fcntl(sock, F_GETFL, 0)
-        if flags >= 0 {
-            _ = Darwin.fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+        guard flags >= 0, Darwin.fcntl(sock, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            return .failure(BLEError.message("无法启用非阻塞 TCP（\(errno)）"))
         }
-
-        lock.lock()
-        if closed {
-            lock.unlock()
-            Darwin.close(sock)
-            return .failure(CancellationError())
-        }
-        self.fd = sock
-        lock.unlock()
-
+        guard !isClosed else { return .failure(CancellationError()) }
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 Darwin.connect(sock, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -577,36 +582,38 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
         if rc != 0 {
             let err = errno
             if err != EINPROGRESS {
-                closeSocket(sock)
                 return .failure(connectError(errno: err))
             }
             let deadline = ProcessInfo.processInfo.systemUptime + connectTimeout
             while true {
                 if isClosed {
-                    closeSocket(sock)
                     return .failure(CancellationError())
                 }
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
                 if remaining <= 0 {
-                    closeSocket(sock)
                     return .failure(connectError(errno: ETIMEDOUT))
                 }
                 var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
-                let waitMs = Int32(min(500.0, max(1.0, remaining * 1000.0)))
+                let waitMs = Int32(min(100.0, max(1.0, remaining * 1000.0)))
                 let prc = Darwin.poll(&pfd, 1, waitMs)
                 if prc < 0 {
                     if errno == EINTR { continue }
                     let perr = errno
-                    closeSocket(sock)
                     return .failure(connectError(errno: perr))
                 }
                 if prc == 0 { continue }
                 var soError: Int32 = 0
                 var len = socklen_t(MemoryLayout<Int32>.size)
-                _ = Darwin.getsockopt(sock, SOL_SOCKET, SO_ERROR, &soError, &len)
+                guard pfd.revents & Int16(POLLNVAL) == 0,
+                      Darwin.getsockopt(sock, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else {
+                    return .failure(connectError(errno: EBADF))
+                }
                 if soError != 0 {
-                    closeSocket(sock)
                     return .failure(connectError(errno: soError))
+                }
+                guard pfd.revents & Int16(POLLOUT) != 0,
+                      pfd.revents & Int16(POLLERR | POLLHUP) == 0 else {
+                    return .failure(connectError(errno: ECONNABORTED))
                 }
                 break
             }
@@ -615,7 +622,6 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
         lock.lock()
         if closed {
             lock.unlock()
-            closeSocket(sock)
             return .failure(CancellationError())
         }
         opened = true
@@ -625,7 +631,7 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
 
     func send(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            sendQueue.async { [self] in
+            ioQueue.async { [self] in
                 guard let sock = self.activeFD else {
                     continuation.resume(throwing: BLEError.message("车机连接已关闭"))
                     return
@@ -658,8 +664,11 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
                                 return .failure(BLEError.message("发送超时：车机停止接收数据"))
                             }
                             var pfd = pollfd(fd: sock, events: Int16(POLLOUT), revents: 0)
-                            let waitMs = Int32(min(250.0, max(1.0, remaining * 1000.0)))
+                            let waitMs = Int32(min(100.0, max(1.0, remaining * 1000.0)))
                             let prc = Darwin.poll(&pfd, 1, waitMs)
+                            if prc > 0 && pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP) != 0 {
+                                return .failure(BLEError.message("TCP 发送路径已关闭"))
+                            }
                             if prc < 0 && errno != EINTR {
                                 return .failure(BLEError.message("发送失败：\(Self.describeErrno(errno))"))
                             }
@@ -681,7 +690,7 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
 
     func receive(timeout: TimeInterval?) async -> TftTcpChunk {
         await withCheckedContinuation { (continuation: CheckedContinuation<TftTcpChunk, Never>) in
-            recvQueue.async { [self] in
+            ioQueue.async { [self] in
                 guard let sock = self.activeFD else {
                     continuation.resume(returning: .closed(nil))
                     return
@@ -712,12 +721,17 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
                                 continuation.resume(returning: .timeout)
                                 return
                             }
-                            waitMs = Int32(min(250.0, max(1.0, remaining * 1000.0)))
+                            waitMs = Int32(min(100.0, max(1.0, remaining * 1000.0)))
                         } else {
-                            waitMs = 250
+                            waitMs = 100
                         }
                         var pfd = pollfd(fd: sock, events: Int16(POLLIN), revents: 0)
                         let prc = Darwin.poll(&pfd, 1, waitMs)
+                        // HUP 可能伴随最后一帧，先由 recv 读尽数据。
+                        if prc > 0 && pfd.revents & Int16(POLLNVAL) != 0 {
+                            continuation.resume(returning: .closed("TCP 描述符无效"))
+                            return
+                        }
                         if prc < 0 && errno != EINTR {
                             continuation.resume(returning: .closed(Self.describeErrno(errno)))
                             return
@@ -733,13 +747,35 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
 
     func close() {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         closed = true
+        lock.unlock()
+        // 当前非阻塞操作在下一次检查时退出，绝不从取消线程关闭正在使用的 fd。
+        ioQueue.async { [self] in releaseSocket() }
+    }
+
+    private func releaseSocket() {
+        guard fd >= 0 else { return }
         let sock = fd
         fd = -1
-        lock.unlock()
-        if sock >= 0 {
-            _ = Darwin.shutdown(sock, SHUT_RDWR)
-            Darwin.close(sock)
+        _ = Darwin.shutdown(sock, SHUT_RDWR)
+        Darwin.close(sock)
+    }
+
+    deinit { releaseSocket() }
+
+    func diagnostics() async -> String {
+        await withCheckedContinuation { continuation in
+            ioQueue.async { [self] in
+                guard let sock = activeFD else { continuation.resume(returning: "TCP 已关闭"); return }
+                var info = tcp_connection_info()
+                var size = socklen_t(MemoryLayout<tcp_connection_info>.size)
+                guard Darwin.getsockopt(sock, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) == 0 else {
+                    continuation.resume(returning: "\(interfaceName) TCP 统计不可用（\(errno)）")
+                    return
+                }
+                continuation.resume(returning: "\(interfaceName) RTT=\(info.tcpi_srtt)ms rwnd=\(info.tcpi_snd_wnd)B cwnd=\(info.tcpi_snd_cwnd)B 待发及在途=\(info.tcpi_snd_sbbytes)B 累计重传=\(info.tcpi_txretransmitbytes)B")
+            }
         }
     }
 
@@ -754,14 +790,6 @@ final class PosixTcpConnection: TftTcpConnection, @unchecked Sendable {
         defer { lock.unlock() }
         guard !closed, opened, fd >= 0 else { return nil }
         return fd
-    }
-
-    private func closeSocket(_ sock: Int32) {
-        lock.lock()
-        if fd == sock { fd = -1 }
-        lock.unlock()
-        _ = Darwin.shutdown(sock, SHUT_RDWR)
-        Darwin.close(sock)
     }
 
     private func connectError(errno code: Int32) -> Error {

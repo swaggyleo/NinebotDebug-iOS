@@ -249,8 +249,8 @@ final class AppModel: ObservableObject {
             stopPowerPolling()
             displayCapEnabled = nil
             tftHotspotRecovery = nil
-            rememberedManualHotspot = nil
-        tftWiFiLinkState = .idle
+            prefersManualHotspot = false
+            tftWiFiLinkState = .idle
         }
     }
 
@@ -262,7 +262,8 @@ final class AppModel: ObservableObject {
     @Published var tftWriteTransport: TftWriteTransport = .wifi
     @Published var tftHotspotRecovery: TftHotspotRecovery?
     @Published var tftWiFiLinkState: TftWiFiLinkState = .idle
-    private var rememberedManualHotspot: ManualTftHotspot?
+    // 只记住手动模式。每次新操作重新读取仪表信息，不能沿用上次的人工 SSID 确认。
+    private var prefersManualHotspot = false
     private var afterTftDismissal: (() -> Void)?
     @Published var checks: [String: String] = [:]
 
@@ -468,7 +469,7 @@ final class AppModel: ObservableObject {
         connectedDeviceID = nil
         connectionGeneration = UUID()
         tftHotspotRecovery = nil
-        rememberedManualHotspot = nil
+        prefersManualHotspot = false
         tftWiFiLinkState = .idle
         connected = false
         authenticated = false
@@ -747,7 +748,7 @@ final class AppModel: ObservableObject {
     }
 
     func checkTftWiFiConnection() {
-        checkTftWiFiConnection(generation: connectionGeneration, manualHotspot: rememberedManualHotspot)
+        checkTftWiFiConnection(generation: connectionGeneration, manualHotspot: nil)
     }
 
     private func checkTftWiFiConnection(generation: UUID, manualHotspot: ManualTftHotspot?) {
@@ -768,8 +769,7 @@ final class AppModel: ObservableObject {
             }
             do {
                 let hotspot: TftWiFiInfo
-                let resolvedManualHotspot = manualHotspot ?? rememberedManualHotspot
-            let mode = resolvedManualHotspot?.mode ?? .automatic
+                let mode = manualHotspot?.mode ?? (prefersManualHotspot ? .manual(.systemSSID) : .automatic)
                 if let manualHotspot {
                     hotspot = manualHotspot.info
                 } else {
@@ -816,12 +816,13 @@ final class AppModel: ObservableObject {
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
                 appendLog("[TFT Wi-Fi] 检查失败：\(status)")
                 if let hotspot = recoveryHotspot {
-                    rememberedManualHotspot = nil
+                    prefersManualHotspot = false
                     tftHotspotRecovery = TftHotspotRecovery(hotspot: hotspot, error: error, onContinue: { [weak self] verification in
-                        guard let self else { return }
+                        guard let self, self.authenticated, self.connectionGeneration == generation,
+                              self.tftHotspotRecovery != nil else { return }
                         self.tftHotspotRecovery = nil
                         let manual = ManualTftHotspot(info: hotspot, verification: verification)
-                        self.rememberedManualHotspot = manual
+                        self.prefersManualHotspot = true
                         self.checkTftWiFiConnection(generation: generation, manualHotspot: manual)
                     })
                 } else {
@@ -1144,6 +1145,7 @@ final class AppModel: ObservableObject {
         }
         guard validateWrite(kind), let writeSession = vehicleSession else { return }
         // 同一个任务涵盖连接、确认、写入、断点重连、校验和重启请求。
+        if tftTransport == .wifi { stopPowerPolling() }
         let screen = ScreenAwake()
         busy = true
         preparingTFT = tftTransport == .wifi
@@ -1172,8 +1174,7 @@ final class AppModel: ObservableObject {
             var wifiPreparing = tftTransport == .wifi
             var recoveryHotspot: TftWiFiInfo?
             var restoreDisplay = false
-            let resolvedManualHotspot = manualHotspot ?? rememberedManualHotspot
-            let mode = resolvedManualHotspot?.mode ?? .automatic
+            let mode = manualHotspot?.mode ?? (prefersManualHotspot ? .manual(.systemSSID) : .automatic)
 
             @MainActor func checkTarget() throws {
                 try Task.checkCancellation()
@@ -1302,8 +1303,8 @@ final class AppModel: ObservableObject {
                     }
                     try checkTarget()
                     let hotspot: TftWiFiInfo
-                    if let resolvedManualHotspot {
-                        hotspot = resolvedManualHotspot.info
+                    if let manualHotspot {
+                        hotspot = manualHotspot.info
                     } else {
                         hotspot = try await upgradeNetwork.read(client, log)
                     }
@@ -1378,13 +1379,14 @@ final class AppModel: ObservableObject {
 
     private func offerTftRecovery(_ kind: WriteKind, selection: WriteSelection, hotspot: TftWiFiInfo?, error: Error) {
         if let hotspot {
-            rememberedManualHotspot = nil
+            prefersManualHotspot = false
             tftHotspotRecovery = TftHotspotRecovery(
                 hotspot: hotspot, error: error,
                 onContinue: { [weak self] verification in
-                    guard let self else { return }
+                    guard let self, self.authenticated, self.writeSelection(for: kind) == selection,
+                          self.tftHotspotRecovery != nil else { return }
                     let manual = ManualTftHotspot(info: hotspot, verification: verification)
-                    self.rememberedManualHotspot = manual
+                    self.prefersManualHotspot = true
                     self.confirmTftRetry(kind, selection: selection, transport: .wifi, manualHotspot: manual)
                 },
                 onUseBluetooth: { [weak self] in

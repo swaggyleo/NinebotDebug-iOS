@@ -11,7 +11,7 @@ struct TftWiFiOTAClient {
         var errorDescription: String? {
             switch self {
             case .localNetworkDenied:
-                return "没有「本地网络」权限：请到系统设置的「隐私与安全性 → 本地网络」中允许 No.9调试。"
+                return "连接受限，请检查系统设置的「隐私与安全性 → 本地网络」中允许 No.9调试。"
             case .unavailable(let reason):
                 return reason
             }
@@ -35,9 +35,8 @@ struct TftWiFiOTAClient {
         /// 收到「重传」之后，等多久没有新的应答才算安静（车机对乱序的包会每包回一条重传请求）
         var quietAfterResend: TimeInterval = 0.5
         var maxResends = 5
-        /// 整窗一次交给 TCP 协议栈发送（128 包 ≈ 17.5 KB），对齐安卓 OutputStream 连续写入内核缓冲区的行为，
-        /// 避免 4 包一停等触发 iOS NWConnection 串行 await 与车机 Delayed ACK 拖慢；由 TCP 滑动窗口自动按车机 rwnd 流控。
-        var packetsPerSend = TftWiFiOta.defaultWindow
+        /// 对齐 Android 每 4 帧 flush。每批检查取消，仍按车机协商的窗口等待应答。
+        var packetsPerSend = 4
 
         static let production = Timing()
     }
@@ -47,7 +46,7 @@ struct TftWiFiOTAClient {
         /// (百分比, 已确认的包数, 总包数)
         var onProgress: (Int, Int, Int) -> Void = { _, _, _ in }
         /// 每一帧：("c" 手机→车机 / "d" 车机→手机, 十六进制)。默认不记，测试用它逐帧比对
-        var onTrace: (String, String) -> Void = { _, _ in }
+        var onTrace: ((String, String) -> Void)? = nil
         /// 写入前再次确认仪表与热点。TCP 建连本身不能确认连接目标的身份。
         var validateConnection: () async throws -> Void = {}
         /// 连上车机之后调用一次（发 IAP BEGIN 之前）
@@ -84,7 +83,7 @@ struct TftWiFiOTAClient {
         try Task.checkCancellation()
     }
 
-    /// 连续多次 TCP 握手测速，返回每次成功连接的往返延迟（毫秒）。
+    /// 应用层建连时间，包括接口查询和首次重试，不等同于 TCP RTT。
     func measureLatency(host: String, samples: Int = 3, onStage: (String) -> Void = { _ in }) async throws -> [Int] {
         let count = max(1, samples)
         var rtts: [Int] = []
@@ -221,6 +220,7 @@ struct TftWiFiOTAClient {
         var bucketSendSec: TimeInterval = 0
         var bucketAckSec: TimeInterval = 0
         var bucketWindows = 0
+        var attempts = 0
         while packetIndex < packetCount {
             try Task.checkCancellation()
             let window = ack.window
@@ -230,13 +230,14 @@ struct TftWiFiOTAClient {
             let windowEnd = min(packetCount - 1, packetIndex + (window - 1 - packetIndex % window))
             let batchPacketCount = min(timing.packetsPerSend, windowEnd - packetIndex + 1)
             var batch = Data(capacity: batchPacketCount * (TftWiFiOta.packetSize + 9))
+            attempts += 1
             let sendStarted = ProcessInfo.processInfo.systemUptime
             for index in packetIndex...windowEnd {
                 let offset = index * TftWiFiOta.packetSize
                 let end = min(firmware.count, offset + TftWiFiOta.packetSize)
                 let frame = TftWiFiOta.request(command: TftWiFiOta.cmdIapWrite, index: index % window,
                                                payload: firmware.slice(offset, end))
-                events.onTrace("c", Hex.string(frame))
+                events.onTrace?("c", Hex.string(frame))
                 batch.append(frame)
                 if (index - packetIndex + 1) % timing.packetsPerSend == 0 || index == windowEnd {
                     try Task.checkCancellation()
@@ -245,7 +246,11 @@ struct TftWiFiOTAClient {
                 }
             }
             let sendFinished = ProcessInfo.processInfo.systemUptime
-            bucketSendSec += (sendFinished - sendStarted)
+            let sample = attempts <= 10 || (windowEnd + 1) * 100 / packetCount >= nextLogPercent
+            var tcp = ""
+            if sample, let socket = connection as? PosixTcpConnection {
+                tcp = await socket.diagnostics()
+            }
 
             // 等这个窗口的确认。车机对乱序的包会连着回好几条「重传」，收到之后要等到安静再重发，
             // 否则下一次读到的还是旧的重传请求（把它当成又一次失败，重传次数很快用完）。
@@ -257,6 +262,10 @@ struct TftWiFiOTAClient {
                 guard let response = try await nextResponse(connection, stream: &stream, deadline: responseDeadline,
                                                             readTimeout: timing.writeTimeout, events: events) else {
                     if resendFrom != nil { break }
+                    if let socket = connection as? PosixTcpConnection {
+                        let state = await socket.diagnostics()
+                        throw BLEError.message("等待车机确认第 \(windowEnd + 1)/\(packetCount) 包超时，未收到有效的写入应答。\(state)")
+                    }
                     throw BLEError.message(
                         "等待车机确认第 \(windowEnd + 1)/\(packetCount) 包超时，未收到有效的写入应答。")
                 }
@@ -292,7 +301,14 @@ struct TftWiFiOTAClient {
                 packetIndex = from
                 continue
             }
-            bucketAckSec += (ProcessInfo.processInfo.systemUptime - sendFinished)
+            let confirmedAt = ProcessInfo.processInfo.systemUptime
+            bucketSendSec += sendFinished - sendStarted
+            bucketAckSec += confirmedAt - sendFinished
+            if !tcp.isEmpty {
+                let sendMs = Int((sendFinished - sendStarted) * 1000)
+                let ackMs = Int((confirmedAt - sendFinished) * 1000)
+                events.onStage("至第 \(windowEnd + 1) 包，每批 \(timing.packetsPerSend) 帧，组帧及提交 \(sendMs)ms，提交后等应答 \(ackMs)ms，提交时 \(tcp)")
+            }
             bucketWindows += 1
             resends = 0
             packetIndex = windowEnd + 1
@@ -301,12 +317,12 @@ struct TftWiFiOTAClient {
             if pct >= nextLogPercent && packetCount >= 1000 {
                 let now = ProcessInfo.processInfo.systemUptime
                 let elapsed = max(0.001, now - bucketStart)
-                let bytes = Double((packetIndex - bucketStartPacket) * TftWiFiOta.packetSize)
+                let bytes = Double(min(firmware.count, packetIndex * TftWiFiOta.packetSize) - bucketStartPacket * TftWiFiOta.packetSize)
                 let kbps = bytes / 1024.0 / elapsed
                 let w = max(1, bucketWindows)
                 let avgSendMs = Int((bucketSendSec / Double(w) * 1000.0).rounded())
                 let avgAckMs = Int((bucketAckSec / Double(w) * 1000.0).rounded())
-                events.onStage(String(format: "进度 %d%%（%d/%d 包）· 实时 %.1f KB/s（每窗发包 %d ms / 等车机ACK %d ms）",
+                events.onStage(String(format: "进度 %d%%（%d/%d 包）· 区间 %.1f KiB/s（平均组帧及提交 %d ms / 提交后等应答 %d ms）",
                                       pct, packetIndex, packetCount, kbps, avgSendMs, avgAckMs))
                 nextLogPercent = (pct / 10 + 1) * 10
                 bucketStart = now
@@ -327,12 +343,17 @@ struct TftWiFiOTAClient {
         let packetCount = (firmware.count + TftWiFiOta.packetSize - 1) / TftWiFiOta.packetSize
         // 3. IAP VERIFY（固件里的命令名叫 CRC）：车机对收到的全部内容算 MD5，与 BEGIN 里的一致才通过
         events.onStage(String(format: "传输完成，车机校验固件（IAP CRC 0x%08X）…", ninebotIapChecksum(firmware)))
-        let verify = try await exchange(TftWiFiOta.request(command: TftWiFiOta.cmdIapCrc, index: 0,
+        let verify: TftWireFrame
+        do {
+            verify = try await exchange(TftWiFiOta.request(command: TftWiFiOta.cmdIapCrc, index: 0,
                                                             payload: Data.le32(ninebotIapChecksum(firmware))),
                                         timeout: timing.verifyTimeout, stage: "TFT Wi-Fi 校验",
                                         connection: connection, stream: &stream, events: events) { response in
             // 原厂 VERIFY 不带序号；跨过清空阶段才到的 WRITE 确认仍须跳过。
             response.payload.count < 4 || (response.status != 0 && response.status != 5)
+        }
+        } catch {
+            throw BLEError.message("校验结果未知，仪表可能自动重启。请保持供电，待稳定后核对版本。\(error.localizedDescription)")
         }
         guard verify.status == 0 else {
             throw BLEError.message("TFT Wi-Fi 校验失败：\(TftWiFiOta.statusText(verify.status))")
@@ -341,11 +362,11 @@ struct TftWiFiOTAClient {
         // 4. IAP RESET：请求车机重启。校验成功与发送重启请求分别报告。
         events.onStage("校验通过，通知车机重启并安装…")
         let reset = TftWiFiOta.request(command: TftWiFiOta.cmdIapReset, index: 0, payload: Data())
-        events.onTrace("c", Hex.string(reset))
+        events.onTrace?("c", Hex.string(reset))
         do {
             try await connection.send(reset)
         } catch {
-            throw BLEError.message("TFT Wi-Fi 校验通过，重启请求未确认：\(error.localizedDescription)")
+            throw BLEError.message("TFT Wi-Fi 校验通过，重启请求未确认，请保持供电并等仪表稳定后核对版本：\(error.localizedDescription)")
         }
         try await Task.sleep(nanoseconds: 600_000_000)
         events.onProgress(100, packetCount, packetCount)
@@ -356,7 +377,7 @@ struct TftWiFiOTAClient {
     private static func exchange(_ frame: Data, timeout: TimeInterval, stage: String,
                                  connection: TftTcpConnection, stream: inout TftResponseStream,
                                  events: Events, accepts: (TftWireFrame) -> Bool = { _ in true }) async throws -> TftWireFrame {
-        events.onTrace("c", Hex.string(frame))
+        events.onTrace?("c", Hex.string(frame))
         try await connection.send(frame)
         let responseDeadline = deadline(after: timeout)
         while let response = try await nextResponse(connection, stream: &stream, deadline: responseDeadline, events: events) {
@@ -376,12 +397,12 @@ struct TftWiFiOTAClient {
             read: while true {
                 switch stream.next() {
                 case .response(let frame):
-                    events.onTrace("d", Hex.string(frame.raw))
+                    events.onTrace?("d", Hex.string(frame.raw))
                     guard frame.status == 0 else {
                         throw BLEError.message("TFT Wi-Fi IAP WRITE 失败：\(TftWiFiOta.statusText(frame.status))")
                     }
                 case .invalid:
-                    throw BLEError.message("车机应答的校验和不符，已停止（传输中止，不会安装）")
+                    throw BLEError.message("车机应答的校验和不符，已停止发送，请保持供电并核对仪表状态")
                 case nil:
                     break read
                 }
@@ -405,10 +426,10 @@ struct TftWiFiOTAClient {
             guard timeLeft > 0 else { return nil }
             switch stream.next() {
             case .response(let frame):
-                events.onTrace("d", Hex.string(frame.raw))
+                events.onTrace?("d", Hex.string(frame.raw))
                 return frame
             case .invalid:
-                throw BLEError.message("车机应答的校验和不符，已停止（传输中止，不会安装）")
+                throw BLEError.message("车机应答的校验和不符，已停止发送，请保持供电并核对仪表状态")
             case nil:
                 break
             }
@@ -417,7 +438,7 @@ struct TftWiFiOTAClient {
                 stream.append(chunk)
             case .closed(let reason):
                 throw BLEError.message("车机断开了连接" + (reason.map { "（\($0)）" } ?? "")
-                    + "。如果它正在重启，说明本次传输没有完成，不会安装。")
+                    + "。请保持供电，待仪表稳定后核对版本和升级状态。")
             case .timeout:
                 return nil
             }

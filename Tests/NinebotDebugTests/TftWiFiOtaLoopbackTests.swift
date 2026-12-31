@@ -244,6 +244,26 @@ final class TftWiFiOtaLoopbackTests: XCTestCase {
         server.inspect { assertDelivered(firmware, to: $0) }
     }
 
+    func testPosixCloseWhileReceivingIsIdempotent() async throws {
+        let silent = SilentServer(listener: try NWListener(using: .tcp, on: .any),
+                                  queue: DispatchQueue(label: "tests.posix.close"))
+        let port = try await silent.start()
+        defer { silent.stop() }
+        for _ in 0..<12 {
+            let socket = PosixTcpConnection(host: "127.0.0.1", port: Int(port))
+            try await socket.open()
+            let pending = Task { await socket.receive(timeout: 2) }
+            try await Task.sleep(nanoseconds: 5_000_000)
+            DispatchQueue.concurrentPerform(iterations: 4) { _ in socket.close() }
+            let result = await pending.value
+            XCTAssertEqual(result, .closed(nil))
+            do {
+                try await socket.open()
+                XCTFail("已关闭的连接不得复用")
+            } catch is CancellationError {}
+        }
+    }
+
     /// 只收不应的服务
     private final class SilentServer {
         private let listener: NWListener

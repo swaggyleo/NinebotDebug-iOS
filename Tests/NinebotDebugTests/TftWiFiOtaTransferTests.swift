@@ -729,10 +729,12 @@ final class TftWiFiOtaTransferTests: XCTestCase {
         XCTAssertTrue(run.sentFrames.isEmpty, "nothing is sent on a connection that never opened")
     }
 
-    func testProductionSendsFullWindowPerFlush() async throws {
-        // 整窗一次提交给内核 TCP 协议栈流控（128 包 = 17536 字节），避免小包串行 await 触发 Delayed ACK 拖慢
-        XCTAssertEqual(TftWiFiOTAClient.Timing.production.packetsPerSend, TftWiFiOta.defaultWindow)
-        XCTAssertEqual(TftWiFiOta.defaultWindow * (TftWiFiOta.packetSize + 9), 17536)
+    func testProductionSendsFourFramesAndShortTail() async throws {
+        let dash = TftMockDash()
+        let pipe = PipeConnection(dash: dash)
+        XCTAssertNil(TftWiFiOTAClient.Events().onTrace)
+        try await TftWiFiOTAClient.transfer(firmware: Reference.firmware(count: 128 * 128 + 25), connection: pipe)
+        XCTAssertEqual(pipe.writeBatchBytes, Array(repeating: 548, count: 32) + [34])
     }
 }
 
