@@ -192,6 +192,17 @@ struct ManualTftHotspot {
     let verification: TftWiFiNetwork.HotspotVerification
 
     var mode: TftWiFiNetwork.JoinMode { .manual(verification) }
+
+    // 同一次操作最多引导一次。TCP、权限和前后台错误需要显示原始原因。
+    static func shouldOffer(for error: Error, retry: ManualTftHotspot?) -> Bool {
+        guard retry == nil, let join = error as? TftWiFiNetwork.JoinError else { return false }
+        switch join {
+        case .configurationFailed, .associationUnconfirmed, .ssidUnavailable, .differentNetwork:
+            return true
+        case .userDenied, .notInForeground:
+            return false
+        }
+    }
 }
 
 @MainActor
@@ -264,6 +275,7 @@ final class AppModel: ObservableObject {
     @Published var tftWiFiLinkState: TftWiFiLinkState = .idle
     // 只记住手动模式。每次新操作重新读取仪表信息，不能沿用上次的人工 SSID 确认。
     private var prefersManualHotspot = false
+    private var activeLatencyCheck: UUID?
     private var afterTftDismissal: (() -> Void)?
     @Published var checks: [String: String] = [:]
 
@@ -748,21 +760,30 @@ final class AppModel: ObservableObject {
     }
 
     func checkTftWiFiConnection() {
+        guard tftHotspotRecovery == nil, afterTftDismissal == nil else { return }
         checkTftWiFiConnection(generation: connectionGeneration, manualHotspot: nil)
     }
 
     private func checkTftWiFiConnection(generation: UUID, manualHotspot: ManualTftHotspot?) {
         guard connected, authenticated, connectionGeneration == generation, !busy, !extraBusy, !throttleBusy else { return }
         extraBusy = true
+        let checkID = UUID()
+        activeLatencyCheck = checkID
         status = "正在执行 TFT Wi-Fi 延迟连通测试…"
         tftWiFiLinkState = .checking("正在读取车机热点并准备 3 次延迟采样…")
         appendLog("[TFT Wi-Fi] 开始延迟连通测试")
         Task { [self] in
-            defer { extraBusy = false }
-            var recoveryHotspot = manualHotspot?.info
+            defer {
+                if activeLatencyCheck == checkID {
+                    activeLatencyCheck = nil
+                    extraBusy = false
+                }
+            }
+            var recoveryHotspot: TftWiFiInfo?
             let log: (String) -> Void = { [weak self] text in
                 Task { @MainActor in
-                    guard let self, self.connectionGeneration == generation else { return }
+                    guard let self, self.connectionGeneration == generation,
+                          self.activeLatencyCheck == checkID else { return }
                     self.tftWiFiLinkState = .checking(text)
                     self.appendLog("[TFT Wi-Fi] \(text)")
                 }
@@ -773,13 +794,13 @@ final class AppModel: ObservableObject {
                 if let manualHotspot {
                     hotspot = manualHotspot.info
                 } else {
-                    hotspot = try await client.readTftWiFiInfo(onStage: log)
+                    hotspot = try await upgradeNetwork.read(client, log)
                     recoveryHotspot = hotspot
                 }
                 guard connected, authenticated, connectionGeneration == generation else { return }
                 var samples: [Int] = []
                 let sampleAttempts = 3
-                try await TftWiFiNetwork.withHotspot(hotspot, mode: mode, onStage: log) {
+                try await upgradeNetwork.withHotspot(hotspot, mode, log) {
                     guard self.connected, self.authenticated, self.connectionGeneration == generation else {
                         throw BLEError.message("蓝牙连接已改变，请重新认证后再检查")
                     }
@@ -788,7 +809,7 @@ final class AppModel: ObservableObject {
                         samples: sampleAttempts,
                         onStage: log
                     )
-                    try await TftWiFiNetwork.verifyCurrentHotspot(hotspot, allowing: mode.verification)
+                    try await self.upgradeNetwork.verify(hotspot, mode.verification)
                 }
                 guard connected, authenticated, connectionGeneration == generation else { return }
                 let report = TftWiFiLatencyReport(
@@ -815,15 +836,16 @@ final class AppModel: ObservableObject {
                 tftWiFiLinkState = .failed(status)
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
                 appendLog("[TFT Wi-Fi] 检查失败：\(status)")
-                if let hotspot = recoveryHotspot {
-                    prefersManualHotspot = false
+                if let hotspot = recoveryHotspot, ManualTftHotspot.shouldOffer(for: error, retry: manualHotspot) {
                     tftHotspotRecovery = TftHotspotRecovery(hotspot: hotspot, error: error, onContinue: { [weak self] verification in
                         guard let self, self.authenticated, self.connectionGeneration == generation,
                               self.tftHotspotRecovery != nil else { return }
-                        self.tftHotspotRecovery = nil
                         let manual = ManualTftHotspot(info: hotspot, verification: verification)
                         self.prefersManualHotspot = true
-                        self.checkTftWiFiConnection(generation: generation, manualHotspot: manual)
+                        self.afterTftDismissal = { [weak self] in
+                            self?.checkTftWiFiConnection(generation: generation, manualHotspot: manual)
+                        }
+                        self.tftHotspotRecovery = nil
                     })
                 } else {
                     alert = AlertState(title: "TFT Wi-Fi 检查失败", message: status)
@@ -1368,7 +1390,9 @@ final class AppModel: ObservableObject {
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
                 status = error.localizedDescription
                 appendLog("===== \(stage)：\(error.localizedDescription) =====")
-                if wifiPreparing, !(error is CancellationError), authenticated, writeSelection(for: kind) == selection {
+                if wifiPreparing, authenticated, writeSelection(for: kind) == selection,
+                   (recoveryHotspot == nil && !(error is CancellationError) ||
+                    ManualTftHotspot.shouldOffer(for: error, retry: manualHotspot)) {
                     offerTftRecovery(kind, selection: selection, hotspot: recoveryHotspot, error: error)
                 } else {
                     alert = AlertState(title: preparingTFT ? "未开始升级" : "写入中断", message: error.localizedDescription)
@@ -1379,7 +1403,6 @@ final class AppModel: ObservableObject {
 
     private func offerTftRecovery(_ kind: WriteKind, selection: WriteSelection, hotspot: TftWiFiInfo?, error: Error) {
         if let hotspot {
-            prefersManualHotspot = false
             tftHotspotRecovery = TftHotspotRecovery(
                 hotspot: hotspot, error: error,
                 onContinue: { [weak self] verification in

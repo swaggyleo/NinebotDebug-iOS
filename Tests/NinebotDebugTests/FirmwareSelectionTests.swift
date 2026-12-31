@@ -5,6 +5,64 @@ import UIKit
 
 final class FirmwareSelectionTests: XCTestCase {
     @MainActor
+    func testLatencyManualRetryWaitsForDismissalAndStopsOnFailure() async throws {
+        let link = UpgradeHotspotStub()
+        link.joinError = .configurationFailed(8)
+        let model = vehicle("1RDA", network: link.network)
+        model.checkTftWiFiConnection()
+        try await waitUntilIdle(model)
+        let sheet = try XCTUnwrap(model.tftHotspotRecovery)
+        link.joinError = .differentNetwork
+        sheet.onContinue(.userConfirmedSSID)
+        XCTAssertNil(model.tftHotspotRecovery)
+        XCTAssertFalse(model.extraBusy)
+        model.tftHotspotSheetDismissed()
+        try await waitUntilIdle(model)
+        model.tftHotspotSheetDismissed()
+        XCTAssertEqual(link.events, ["read", "join", "manual"])
+        XCTAssertNil(model.tftHotspotRecovery)
+        XCTAssertEqual(model.tftWiFiLinkState, .failed(TftWiFiNetwork.JoinError.differentNetwork.localizedDescription))
+        XCTAssertNotNil(model.alert)
+        XCTAssertFalse(model.writingFirmware)
+    }
+
+    @MainActor
+    func testTCPFailureDoesNotOfferHotspotAgain() async throws {
+        let link = UpgradeHotspotStub()
+        var network = link.network
+        network.withHotspot = { _, _, log, _ in
+            log("late status")
+            throw TftWiFiOTAClient.ConnectionError.unavailable("TCP failed")
+        }
+        let model = vehicle("1RDA", network: network)
+        model.checkTftWiFiConnection()
+        try await waitUntilIdle(model)
+        await Task.yield()
+        XCTAssertNil(model.tftHotspotRecovery)
+        XCTAssertEqual(model.tftWiFiLinkState, .failed("TCP failed"))
+        XCTAssertEqual(model.alert?.message, "TCP failed")
+    }
+
+    @MainActor
+    func testManualWriteRetryCannotLoopAfterJoinFailure() async throws {
+        let link = UpgradeHotspotStub()
+        link.joinError = .configurationFailed(8)
+        let model = vehicle("1RDA", network: link.network)
+        model.requestWrite(.tftStock)
+        try await waitUntilIdle(model)
+        let sheet = try XCTUnwrap(model.tftHotspotRecovery)
+        link.joinError = .ssidUnavailable
+        sheet.onContinue(.userConfirmedSSID)
+        model.tftHotspotSheetDismissed()
+        try await waitUntilIdle(model)
+        XCTAssertNil(model.tftHotspotRecovery)
+        XCTAssertNotNil(model.alert)
+        XCTAssertNil(model.confirm)
+        XCTAssertFalse(model.writingFirmware)
+        XCTAssertEqual(link.events, ["read", "join", "manual"])
+    }
+
+    @MainActor
     func testManualHotspotRetryShowsTargetOnlyForThisAttempt() async throws {
         let link = UpgradeHotspotStub()
         let model = vehicle("1RDA", network: link.network)
