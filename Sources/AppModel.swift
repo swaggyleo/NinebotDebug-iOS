@@ -1413,7 +1413,6 @@ final class AppModel: ObservableObject {
             self.requestWrite(kind, transport: transport, manualHotspot: manualHotspot)
         }
         tftHotspotRecovery = nil
-        rememberedManualHotspot = nil
         tftWiFiLinkState = .idle
     }
 
