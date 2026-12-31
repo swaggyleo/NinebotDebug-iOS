@@ -231,6 +231,19 @@ final class TftWiFiOtaLoopbackTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), run.timing.beginTimeout + 5)
     }
 
+    func testPosixTcpConnectionLoopbackTransfer() async throws {
+        let server = try DashServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        let firmware = Reference.firmware(count: 260 * TftWiFiOta.packetSize)
+        let run = TransferRun()
+        let connection = PosixTcpConnection(host: "127.0.0.1", port: Int(port),
+                                            connectTimeout: 5, sendTimeout: 5)
+        try await TftWiFiOTAClient.transfer(firmware: firmware, connection: connection,
+                                            timing: .production, events: run.clientEvents)
+        server.inspect { assertDelivered(firmware, to: $0) }
+    }
+
     /// 只收不应的服务
     private final class SilentServer {
         private let listener: NWListener

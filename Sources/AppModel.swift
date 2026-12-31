@@ -249,6 +249,7 @@ final class AppModel: ObservableObject {
             stopPowerPolling()
             displayCapEnabled = nil
             tftHotspotRecovery = nil
+            rememberedManualHotspot = nil
         tftWiFiLinkState = .idle
         }
     }
@@ -261,6 +262,7 @@ final class AppModel: ObservableObject {
     @Published var tftWriteTransport: TftWriteTransport = .wifi
     @Published var tftHotspotRecovery: TftHotspotRecovery?
     @Published var tftWiFiLinkState: TftWiFiLinkState = .idle
+    private var rememberedManualHotspot: ManualTftHotspot?
     private var afterTftDismissal: (() -> Void)?
     @Published var checks: [String: String] = [:]
 
@@ -466,6 +468,7 @@ final class AppModel: ObservableObject {
         connectedDeviceID = nil
         connectionGeneration = UUID()
         tftHotspotRecovery = nil
+        rememberedManualHotspot = nil
         tftWiFiLinkState = .idle
         connected = false
         authenticated = false
@@ -744,7 +747,7 @@ final class AppModel: ObservableObject {
     }
 
     func checkTftWiFiConnection() {
-        checkTftWiFiConnection(generation: connectionGeneration, manualHotspot: nil)
+        checkTftWiFiConnection(generation: connectionGeneration, manualHotspot: rememberedManualHotspot)
     }
 
     private func checkTftWiFiConnection(generation: UUID, manualHotspot: ManualTftHotspot?) {
@@ -765,7 +768,8 @@ final class AppModel: ObservableObject {
             }
             do {
                 let hotspot: TftWiFiInfo
-                let mode = manualHotspot?.mode ?? .automatic
+                let resolvedManualHotspot = manualHotspot ?? rememberedManualHotspot
+            let mode = resolvedManualHotspot?.mode ?? .automatic
                 if let manualHotspot {
                     hotspot = manualHotspot.info
                 } else {
@@ -812,11 +816,13 @@ final class AppModel: ObservableObject {
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
                 appendLog("[TFT Wi-Fi] 检查失败：\(status)")
                 if let hotspot = recoveryHotspot {
+                    rememberedManualHotspot = nil
                     tftHotspotRecovery = TftHotspotRecovery(hotspot: hotspot, error: error, onContinue: { [weak self] verification in
                         guard let self else { return }
                         self.tftHotspotRecovery = nil
-                        self.checkTftWiFiConnection(generation: generation,
-                                                    manualHotspot: ManualTftHotspot(info: hotspot, verification: verification))
+                        let manual = ManualTftHotspot(info: hotspot, verification: verification)
+                        self.rememberedManualHotspot = manual
+                        self.checkTftWiFiConnection(generation: generation, manualHotspot: manual)
                     })
                 } else {
                     alert = AlertState(title: "TFT Wi-Fi 检查失败", message: status)
@@ -1166,7 +1172,8 @@ final class AppModel: ObservableObject {
             var wifiPreparing = tftTransport == .wifi
             var recoveryHotspot: TftWiFiInfo?
             var restoreDisplay = false
-            let mode = manualHotspot?.mode ?? .automatic
+            let resolvedManualHotspot = manualHotspot ?? rememberedManualHotspot
+            let mode = resolvedManualHotspot?.mode ?? .automatic
 
             @MainActor func checkTarget() throws {
                 try Task.checkCancellation()
@@ -1295,8 +1302,8 @@ final class AppModel: ObservableObject {
                     }
                     try checkTarget()
                     let hotspot: TftWiFiInfo
-                    if let manualHotspot {
-                        hotspot = manualHotspot.info
+                    if let resolvedManualHotspot {
+                        hotspot = resolvedManualHotspot.info
                     } else {
                         hotspot = try await upgradeNetwork.read(client, log)
                     }
@@ -1371,11 +1378,14 @@ final class AppModel: ObservableObject {
 
     private func offerTftRecovery(_ kind: WriteKind, selection: WriteSelection, hotspot: TftWiFiInfo?, error: Error) {
         if let hotspot {
+            rememberedManualHotspot = nil
             tftHotspotRecovery = TftHotspotRecovery(
                 hotspot: hotspot, error: error,
                 onContinue: { [weak self] verification in
-                    self?.confirmTftRetry(kind, selection: selection, transport: .wifi,
-                                          manualHotspot: ManualTftHotspot(info: hotspot, verification: verification))
+                    guard let self else { return }
+                    let manual = ManualTftHotspot(info: hotspot, verification: verification)
+                    self.rememberedManualHotspot = manual
+                    self.confirmTftRetry(kind, selection: selection, transport: .wifi, manualHotspot: manual)
                 },
                 onUseBluetooth: { [weak self] in
                     self?.confirmTftRetry(kind, selection: selection, transport: .bluetooth)
@@ -1403,6 +1413,7 @@ final class AppModel: ObservableObject {
             self.requestWrite(kind, transport: transport, manualHotspot: manualHotspot)
         }
         tftHotspotRecovery = nil
+        rememberedManualHotspot = nil
         tftWiFiLinkState = .idle
     }
 

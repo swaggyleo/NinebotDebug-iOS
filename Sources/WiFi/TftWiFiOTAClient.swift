@@ -21,7 +21,7 @@ struct TftWiFiOTAClient {
     private let makeConnection: (String) -> TftTcpConnection
 
     init(makeConnection: @escaping (String) -> TftTcpConnection = {
-        NetworkTcpConnection(host: $0, connectTimeout: 8)
+        PosixTcpConnection(host: $0, connectTimeout: 8)
     }) {
         self.makeConnection = makeConnection
     }
@@ -215,6 +215,12 @@ struct TftWiFiOTAClient {
         var packetIndex = startingPacket
         var resends = 0
         var loggedAlternateIndex = false
+        var nextLogPercent = max(10, ((startingPacket * 100 / max(1, packetCount)) / 10 + 1) * 10)
+        var bucketStart = ProcessInfo.processInfo.systemUptime
+        var bucketStartPacket = startingPacket
+        var bucketSendSec: TimeInterval = 0
+        var bucketAckSec: TimeInterval = 0
+        var bucketWindows = 0
         while packetIndex < packetCount {
             try Task.checkCancellation()
             let window = ack.window
@@ -224,6 +230,7 @@ struct TftWiFiOTAClient {
             let windowEnd = min(packetCount - 1, packetIndex + (window - 1 - packetIndex % window))
             let batchPacketCount = min(timing.packetsPerSend, windowEnd - packetIndex + 1)
             var batch = Data(capacity: batchPacketCount * (TftWiFiOta.packetSize + 9))
+            let sendStarted = ProcessInfo.processInfo.systemUptime
             for index in packetIndex...windowEnd {
                 let offset = index * TftWiFiOta.packetSize
                 let end = min(firmware.count, offset + TftWiFiOta.packetSize)
@@ -237,6 +244,8 @@ struct TftWiFiOTAClient {
                     batch.removeAll(keepingCapacity: true)
                 }
             }
+            let sendFinished = ProcessInfo.processInfo.systemUptime
+            bucketSendSec += (sendFinished - sendStarted)
 
             // 等这个窗口的确认。车机对乱序的包会连着回好几条「重传」，收到之后要等到安静再重发，
             // 否则下一次读到的还是旧的重传请求（把它当成又一次失败，重传次数很快用完）。
@@ -283,9 +292,29 @@ struct TftWiFiOTAClient {
                 packetIndex = from
                 continue
             }
+            bucketAckSec += (ProcessInfo.processInfo.systemUptime - sendFinished)
+            bucketWindows += 1
             resends = 0
             packetIndex = windowEnd + 1
-            events.onProgress(min(99, packetIndex * 100 / packetCount), packetIndex, packetCount)
+            let pct = min(99, packetIndex * 100 / packetCount)
+            events.onProgress(pct, packetIndex, packetCount)
+            if pct >= nextLogPercent && packetCount >= 1000 {
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsed = max(0.001, now - bucketStart)
+                let bytes = Double((packetIndex - bucketStartPacket) * TftWiFiOta.packetSize)
+                let kbps = bytes / 1024.0 / elapsed
+                let w = max(1, bucketWindows)
+                let avgSendMs = Int((bucketSendSec / Double(w) * 1000.0).rounded())
+                let avgAckMs = Int((bucketAckSec / Double(w) * 1000.0).rounded())
+                events.onStage(String(format: "进度 %d%%（%d/%d 包）· 实时 %.1f KB/s（每窗发包 %d ms / 等车机ACK %d ms）",
+                                      pct, packetIndex, packetCount, kbps, avgSendMs, avgAckMs))
+                nextLogPercent = (pct / 10 + 1) * 10
+                bucketStart = now
+                bucketStartPacket = packetIndex
+                bucketSendSec = 0
+                bucketAckSec = 0
+                bucketWindows = 0
+            }
         }
 
         // 兼容不带序号的旧应答：先处理已经收到的旧帧。
